@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="description" content="ChessScope — deep Stockfish analysis and skill profiling for your Chess.com games." />
+<title>ChessScope · Deep Chess.com Analysis</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app" id="app">
+
+  <aside class="sidebar" id="sidebar">
+    <button class="brand" id="brandHome" title="Overview">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="8.5" height="8.5" rx="1.5" fill="currentColor"/><rect x="12.5" y="12.5" width="8.5" height="8.5" rx="1.5" fill="currentColor"/><rect x="12.5" y="3" width="8.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="3" y="12.5" width="8.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+      </span>
+      <span class="brand-text"><span class="brand-name">ChessScope</span><span class="brand-tag">Analysis laboratory</span></span>
+    </button>
+
+    <div class="user-switch" id="userSwitch">
+      <button class="user-chip" id="userChip" aria-haspopup="true" aria-expanded="false">
+        <span class="avatar" id="userAvatar">?</span>
+        <span class="user-chip-text"><span class="user-name" id="userName">No player yet</span><span class="user-sub" id="userSub">Enter a Chess.com username</span></span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
+      <div class="user-menu hidden" id="userMenu" role="menu"></div>
+    </div>
+
+    <nav class="nav" id="nav" aria-label="Sections">
+      <div class="nav-group">Profile</div>
+      <button class="nav-item" data-tab="overview"><span class="nav-ico" data-ico="overview"></span><span>Overview</span></button>
+      <button class="nav-item" data-tab="skills"><span class="nav-ico" data-ico="skills"></span><span>Skills</span></button>
+      <button class="nav-item" data-tab="openings"><span class="nav-ico" data-ico="openings"></span><span>Openings</span></button>
+      <button class="nav-item" data-tab="tactics"><span class="nav-ico" data-ico="tactics"></span><span>Tactics &amp; errors</span></button>
+      <button class="nav-item" data-tab="endgames"><span class="nav-ico" data-ico="endgames"></span><span>Endgames &amp; conversion</span></button>
+      <button class="nav-item" data-tab="time"><span class="nav-ico" data-ico="time"></span><span>Time &amp; mindset</span></button>
+      <button class="nav-item" data-tab="playstyle"><span class="nav-ico" data-ico="playstyle"></span><span>Playstyle</span></button>
+      <div class="nav-group">Library</div>
+      <button class="nav-item" data-tab="games"><span class="nav-ico" data-ico="games"></span><span>Games</span></button>
+      <button class="nav-item" data-tab="puzzles"><span class="nav-ico" data-ico="puzzles"></span><span>Puzzles</span><span class="nav-count" id="puzzleCount"></span></button>
+      <button class="nav-item" data-tab="play"><span class="nav-ico" data-ico="play"></span><span>Play the clone</span></button>
+      <button class="nav-item" data-tab="report"><span class="nav-ico" data-ico="report"></span><span>Full report</span></button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <button class="btn btn-primary w100" id="btnNewAnalysis"><span class="plus">+</span> New analysis</button>
+      <button class="btn btn-soft w100" id="btnCustomPgn" title="Analyze one PGN file or pasted game (one-off)"><span class="plus">+</span> Analyze a PGN</button>
+      <div class="engine-status" id="engineStatus"><span class="dot"></span><span id="engineStatusText">Checking engine…</span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar" id="topbar">
+      <div class="scope-info" id="scopeInfo"></div>
+      <div class="topbar-right">
+        <button class="job-chip hidden" id="jobChip" title="View analysis progress"></button>
+        <div class="filters" id="filters">
+          <select id="fPeriod" class="ctl" title="Time period">
+            <option value="all">All time</option>
+            <option value="30">Last 30 days</option>
+            <option value="90">Last 90 days</option>
+            <option value="365">Last 12 months</option>
+            <option value="custom">Custom dates…</option>
+          </select>
+          <input type="date" id="fSince" class="ctl ctl-date hidden" title="From date" />
+          <input type="date" id="fUntil" class="ctl ctl-date hidden" title="To date" />
+          <div class="chip-group" id="fTimeClasses" title="Time controls">
+            <button type="button" class="chip" data-tc="bullet">Bullet</button>
+            <button type="button" class="chip" data-tc="blitz">Blitz</button>
+            <button type="button" class="chip" data-tc="rapid">Rapid</button>
+            <button type="button" class="chip" data-tc="daily">Daily</button>
+          </div>
+          <select id="fColor" class="ctl" title="Colour">
+            <option value="all">Both colours</option>
+            <option value="white">White only</option>
+            <option value="black">Black only</option>
+          </select>
+          <label class="ctl-check" title="Rated games only"><input type="checkbox" id="fRated" checked /><span>Rated</span></label>
+          <button class="btn btn-ghost btn-sm" id="btnResetFilters" title="Reset all filters">Reset</button>
+        </div>
+        <button class="btn btn-icon btn-ghost" id="btnTheme" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
+      </div>
+    </header>
+    <div id="banner" class="banner hidden"></div>
+    <section id="view" class="view" aria-live="polite"></section>
+    <footer class="app-foot">ChessScope runs entirely on this machine · public Chess.com data · local Stockfish</footer>
+  </main>
+</div>
+
+<div id="modalRoot"></div>
+<div id="toastRoot" class="toast-root" aria-live="polite"></div>
+<noscript><div style="padding:40px">ChessScope needs JavaScript enabled.</div></noscript>
+<script src="app.js"></script>
+</body>
+</html>

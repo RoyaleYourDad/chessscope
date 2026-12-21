@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local runtime data, caches and generated output
+/data/
+/reports/
+/engine/
+*.log
+
+# Local scratch / generated files
+/chessscopecontents.txt
+/scripts/_*.py
