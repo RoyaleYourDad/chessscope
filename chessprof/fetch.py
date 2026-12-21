@@ -1,4 +1,13 @@
-"""Load a player's complete Chess.com history (cached raw archives + normalized games)."""
+"""Load a Chess.com player's games lazily, newest-first, with a monthly archive cache.
+
+Chess.com publishes games in monthly archives. Fetching walks those archives
+from newest to oldest and stops as soon as the requested number of matching
+games is available (when ``max_games`` is given) or the date range is covered.
+Asking for "last 50" of a 10,000-game account therefore only downloads the
+newest month or two instead of the full history. Every downloaded archive is
+cached raw and normalized into the local index; later requests reuse it
+without touching the network for months that are already ingested.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +16,7 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,10 +24,25 @@ from pathlib import Path
 import chess
 import chess.pgn
 
-from . import config
+from . import config, filters
 
 UA = "ChessScope/1.0 (local chess analysis; python-chess)"
 API = "https://api.chess.com/pub"
+
+# How long a cached copy of the current month's archive is considered fresh.
+# The current month is still being played, so it is re-checked after this.
+CURRENT_MONTH_TTL = 600
+
+MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+ARCHIVE_URL_RE = re.compile(r"/games/(\d{4})/(\d{1,2})/?$")
+
+SUMMARY_KEYS = (
+    "id", "url", "end_time", "start_time", "date", "time_class", "time_control",
+    "base_seconds", "increment_seconds", "rated", "result", "user_color",
+    "user_result", "user_rating", "opp_rating", "opp_username", "eco", "eco_url",
+    "opening", "opening_family", "opening_variation", "termination",
+    "termination_reason", "ply_count", "final_fen",
+)
 
 
 # ----------------------------------------------------------------------------
@@ -113,6 +138,89 @@ def classify_termination(text: str) -> str:
 
 def _flatten_headers(headers) -> dict:
     return {str(k): str(v) for k, v in headers.items()}
+
+
+# ----------------------------------------------------------------------------
+# Month / archive helpers
+# ----------------------------------------------------------------------------
+def parse_archive_url(url: str) -> tuple[int, int] | None:
+    """Extract (year, month) from a Chess.com archive URL."""
+    m = ARCHIVE_URL_RE.search(str(url or "").strip())
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    if year < 2000 or not (1 <= month <= 12):
+        return None
+    return (year, month)
+
+
+def archive_months(archives) -> list[tuple[str, str]]:
+    """Normalize the API archive listing to [(YYYY-MM, url)] oldest -> newest."""
+    found: dict[str, str] = {}
+    for url in archives or []:
+        ym = parse_archive_url(url)
+        if not ym:
+            continue
+        found[f"{ym[0]:04d}-{ym[1]:02d}"] = str(url)
+    return [(k, found[k]) for k in sorted(found)]
+
+
+def month_of(ts) -> str | None:
+    """UTC 'YYYY-MM' for an epoch timestamp (None when missing/invalid)."""
+    try:
+        t = int(ts)
+    except (TypeError, ValueError):
+        return None
+    if t <= 0:
+        return None
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m")
+
+
+def current_month() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def _current_month_stale(key: str, raw_path: Path, now_key: str, now: float) -> bool:
+    """The current month's archive keeps growing, so refresh it after a short TTL."""
+    if key != now_key:
+        return False
+    try:
+        age = now - raw_path.stat().st_mtime
+    except OSError:
+        return True
+    return age >= CURRENT_MONTH_TTL
+
+
+def _candidate_months(all_keys: list[str], flt: dict) -> tuple[list[str], str | None, str | None]:
+    """Archive months inside the filter's date range, newest first."""
+    since_m = month_of(flt.get("since"))
+    until_m = month_of(flt.get("until"))
+    cands = [
+        k for k in reversed(all_keys)
+        if (since_m is None or k >= since_m) and (until_m is None or k <= until_m)
+    ]
+    return cands, since_m, until_m
+
+
+def _game_sig(rec: dict) -> str:
+    return hashlib.sha1(
+        f"{rec['end_time']}|{rec['result']}|{rec['ply_count']}|{rec['user_color']}".encode()
+    ).hexdigest()[:12]
+
+
+def _normalize_selection(since, until, time_classes, color, rated_only, max_games) -> tuple[dict, int | None]:
+    flt = filters.normalize_filters(
+        since=since, until=until, time_classes=time_classes, color=color, rated_only=rated_only,
+    )
+    cap: int | None = None
+    if max_games not in (None, ""):
+        try:
+            cap = int(max_games)
+        except (TypeError, ValueError):
+            raise ValueError("max_games must be a positive whole number")
+        if cap < 1:
+            raise ValueError("max_games must be at least 1")
+    return flt, cap
 
 
 # ----------------------------------------------------------------------------
@@ -251,7 +359,7 @@ def normalize_game(raw: dict, username: str) -> dict | None:
 
 
 # ----------------------------------------------------------------------------
-# Public API
+# Local cache (raw archives + normalized index)
 # ----------------------------------------------------------------------------
 def user_dir(username: str) -> Path:
     return config.GAMES_DIR / _slug(username)
@@ -259,127 +367,6 @@ def user_dir(username: str) -> Path:
 
 def raw_dir(username: str) -> Path:
     return config.RAW_DIR / _slug(username)
-
-
-def fetch_user_games(username: str, progress=None, refresh: bool = False) -> dict:
-    """Fetch and cache everything for a Chess.com user.
-
-    Returns {"username", "games": [records], "stats": chess.com stats, "profile": lightweight profile}.
-    Raw monthly archives are cached so re-runs only hit the network for new months.
-    """
-    config.ensure_dirs()
-    username = username.strip()
-    low = username.lower()
-    rdir = raw_dir(low)
-    rdir.mkdir(parents=True, exist_ok=True)
-    gdir = user_dir(low)
-    gdir.mkdir(parents=True, exist_ok=True)
-
-    def note(msg, **kw):
-        if progress:
-            progress("fetching", msg, **kw)
-
-    note(f"Fetching profile and game index for {username}...")
-    try:
-        profile = _get_json(f"{API}/player/{_slug(low)}")
-    except Exception as e:
-        raise RuntimeError(f"Chess.com user '{username}' not found ({e})")
-    try:
-        stats = _get_json(f"{API}/player/{_slug(low)}/stats")
-    except Exception:
-        stats = {}
-    archives_path = rdir / "archives.json"
-    archives = _get_json(f"{API}/player/{_slug(low)}/games/archives").get("archives", [])
-    archives_path.write_text(json.dumps({"archives": archives}, indent=1), encoding="utf-8")
-
-    raw_games: list[dict] = []
-    n_arch = len(archives)
-    fetched_any = False
-    for i, url in enumerate(archives):
-        ym = "/".join(url.rstrip("/").split("/")[-2:])
-        p = rdir / f"{ym.replace('/', '-')}.json"
-        note(f"Archive {ym} ({i + 1}/{n_arch})", archive_index=i + 1, archive_total=n_arch)
-        if refresh or not p.exists():
-            try:
-                data = _get_json(url)
-                p.write_text(json.dumps(data), encoding="utf-8")
-                fetched_any = True
-                time.sleep(0.12)
-            except Exception as e:  # keep going with other months
-                note(f"Could not fetch {ym}: {e}")
-                continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        raw_games.extend(data.get("games", []))
-
-    note(f"Parsing {len(raw_games)} PGNs...")
-    records: dict[str, dict] = {}
-    skipped_variants = 0
-    for raw in raw_games:
-        rec = normalize_game(raw, username)
-        if rec is None:
-            skipped_variants += 1
-            continue
-        records[rec["id"]] = rec
-
-    # Write per-game files only when missing or changed (keeps mtimes stable).
-    existing_index_path = gdir / "index.json"
-    old_index = {}
-    if existing_index_path.exists():
-        try:
-            old = json.loads(existing_index_path.read_text(encoding="utf-8"))
-            old_index = {g["id"]: g for g in old.get("games", [])}
-        except Exception:
-            old_index = {}
-
-    summaries = []
-    for gid, rec in records.items():
-        gp = gdir / f"{gid}.json"
-        old_sig = old_index.get(gid, {}).get("sig")
-        new_sig = hashlib.sha1(
-            f"{rec['end_time']}|{rec['result']}|{rec['ply_count']}|{rec['user_color']}".encode()
-        ).hexdigest()[:12]
-        if not gp.exists() or old_sig != new_sig:
-            gp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-        summary = {k: rec[k] for k in (
-            "id", "url", "end_time", "start_time", "date", "time_class", "time_control",
-            "base_seconds", "increment_seconds", "rated", "result", "user_color",
-            "user_result", "user_rating", "opp_rating", "opp_username", "eco", "eco_url",
-            "opening", "opening_family", "opening_variation", "termination",
-            "termination_reason", "ply_count", "final_fen",
-        )}
-        summary["sig"] = new_sig
-        summaries.append(summary)
-    summaries.sort(key=lambda g: g["end_time"])
-
-    # Drop stale game files that no longer belong to the history.
-    valid = set(records)
-    for p in gdir.glob("*.json"):
-        if p.stem not in valid and p.name != "index.json":
-            try:
-                p.unlink()
-            except Exception:
-                pass
-
-    index = {
-        "username": username,
-        "updated_at": int(time.time()),
-        "games": summaries,
-        "stats": stats,
-        "meta": {
-            "joined": profile.get("joined"),
-            "followers": profile.get("followers"),
-            "country": profile.get("country"),
-            "skipped_non_standard": skipped_variants,
-            "archives": n_arch,
-            "archive_fetched_new": fetched_any,
-        },
-    }
-    existing_index_path.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
-    note(f"Loaded {len(summaries)} standard games")
-    return {"username": username, "index": index, "records": list(records.values())}
 
 
 def load_index(username: str) -> dict | None:
@@ -414,5 +401,533 @@ def load_games_with_moves(username: str) -> list[dict]:
     return out
 
 
-# urllib.parse used in _readable_opening
-import urllib.parse  # noqa: E402
+def _load_cache(low: str, rdir: Path) -> tuple[dict, dict[str, list[dict]], dict[str, dict]]:
+    """Load the previous index and group its summaries by archive month.
+
+    Returns (old_index, games_by_month, months_meta). `months_meta` only
+    contains months known to be fully ingested. Legacy indexes (built by the
+    old full-history fetch, before month markers existed) are recognised by
+    their raw archive files, which the old fetch always wrote.
+    """
+    old_index = load_index(low) or {}
+    meta = old_index.get("meta") or {}
+    months_meta: dict[str, dict] = {}
+    raw_meta = meta.get("months")
+    if isinstance(raw_meta, dict):
+        for k, v in raw_meta.items():
+            if MONTH_RE.match(str(k)) and isinstance(v, dict):
+                months_meta[str(k)] = dict(v)
+
+    games_by_month: dict[str, list[dict]] = {}
+    for g in old_index.get("games") or []:
+        mk = g.get("archive") or month_of(g.get("end_time"))
+        if not mk:
+            continue
+        g.setdefault("archive", mk)
+        games_by_month.setdefault(mk, []).append(g)
+
+    if not months_meta and old_index.get("games") and rdir.exists():
+        legacy_skipped = int(meta.get("skipped_non_standard") or 0)
+        for p in sorted(rdir.glob("*.json")):
+            if p.stem == "archives" or not MONTH_RE.match(p.stem):
+                continue
+            months_meta[p.stem] = {"games": len(games_by_month.get(p.stem, [])), "legacy": True}
+        if months_meta and legacy_skipped:
+            # Keep the old aggregate skip count on one month so totals stay accurate.
+            months_meta[max(months_meta)]["skipped_non_standard"] = legacy_skipped
+    return old_index, games_by_month, months_meta
+
+
+def _ingest_archive(data: dict, username: str, gdir: Path, archive_key: str, old_by_id: dict[str, dict]) -> tuple[list[dict], dict, set[str]]:
+    """Normalize every standard game in one raw monthly archive.
+
+    Per-game JSON files are written only when missing or changed so mtimes stay
+    stable. Returns (summaries, month_meta, seen_ids).
+    """
+    by_id: dict[str, dict] = {}
+    skipped = 0
+    for raw in data.get("games") or []:
+        rec = normalize_game(raw, username)
+        if rec is None:
+            skipped += 1
+            continue
+        by_id[rec["id"]] = rec
+    summaries: list[dict] = []
+    for gid, rec in by_id.items():
+        sig = _game_sig(rec)
+        gp = gdir / f"{gid}.json"
+        if not gp.exists() or (old_by_id.get(gid) or {}).get("sig") != sig:
+            gp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+        summary = {k: rec[k] for k in SUMMARY_KEYS}
+        summary["sig"] = sig
+        summary["archive"] = archive_key
+        summaries.append(summary)
+    summaries.sort(key=lambda g: (g.get("end_time") or 0, str(g.get("id") or "")))
+    return summaries, {"games": len(summaries), "skipped_non_standard": skipped}, set(by_id)
+
+
+def archive_coverage(index: dict | None) -> dict:
+    """Summarise how much of a player's Chess.com history is cached locally."""
+    idx = index or {}
+    meta = idx.get("meta") or {}
+    months = meta.get("months")
+    archives = meta.get("archives")
+    cached_months = len(months) if isinstance(months, dict) else None
+    if cached_months is None:
+        # Legacy index (before incremental fetching): whole history was fetched.
+        cached_months = archives
+        complete = bool(archives)
+    elif "history_complete" in meta:
+        complete = bool(meta.get("history_complete"))
+    else:
+        complete = archives is not None and cached_months >= int(archives or 0)
+    return {
+        "cached_months": cached_months,
+        "archives": archives,
+        "history_complete": complete,
+        "partial": (not complete) and bool(archives),
+        "cached_from": meta.get("cached_from"),
+        "cached_to": meta.get("cached_to"),
+        "archives_earliest": meta.get("archives_earliest"),
+        "archives_latest": meta.get("archives_latest"),
+        "cached_games": len(idx.get("games") or []),
+    }
+
+
+def _player_and_archives(low: str, rdir: Path, *, allow_cached_archives: bool, note=None) -> tuple[dict, list[tuple[str, str]]]:
+    """Fetch the player profile and archive listing (the only calls a preview needs)."""
+    try:
+        profile = _get_json(f"{API}/player/{_slug(low)}")
+    except Exception as e:
+        raise RuntimeError(f"Chess.com user '{low}' not found ({e})")
+    try:
+        archives_raw = _get_json(f"{API}/player/{_slug(low)}/games/archives").get("archives", [])
+    except Exception as e:
+        cached = rdir / "archives.json"
+        archives_raw = None
+        if allow_cached_archives and cached.exists():
+            try:
+                archives_raw = json.loads(cached.read_text(encoding="utf-8")).get("archives", [])
+            except Exception:
+                archives_raw = None
+            if archives_raw and note:
+                note("Could not refresh the archive list; using the cached list.")
+        if archives_raw is None:
+            raise RuntimeError(f"Could not list game archives for '{low}': {e}")
+    return profile, archive_months(archives_raw)
+
+
+# ----------------------------------------------------------------------------
+# Public API: selection-driven incremental fetch
+# ----------------------------------------------------------------------------
+def fetch_user_games(
+    username: str,
+    progress=None,
+    refresh: bool = False,
+    *,
+    since=None,
+    until=None,
+    time_classes=None,
+    color=None,
+    rated_only: bool = False,
+    max_games: int | None = None,
+) -> dict:
+    """Fetch the Chess.com games needed for one selection, newest-first and lazily.
+
+    The selection criteria decide *which* monthly archives are downloaded:
+
+    * ``since`` / ``until`` limit the archive months considered;
+    * ``max_games`` stops the newest-first scan as soon as that many matching
+      games are available (from the local cache or freshly downloaded months);
+    * ``time_classes`` / ``color`` / ``rated_only`` decide which games match.
+
+    Without a cap or date bound the whole history is fetched (full profile).
+    Every archive that is read gets normalized into the local index; months
+    already ingested are reused without contact with Chess.com. ``refresh``
+    re-downloads the examined archives before deciding whether to re-index.
+
+    Returns ``{"username", "index", "records", "selected", "filters", "fetch"}``
+    where ``records`` are full game records for the selected games (oldest to
+    newest) and ``fetch`` describes what was examined/downloaded.
+    """
+    config.ensure_dirs()
+    username = (username or "").strip()
+    if not username:
+        raise ValueError("Username is required")
+    low = username.lower()
+    flt, cap = _normalize_selection(since, until, time_classes, color, rated_only, max_games)
+
+    rdir = raw_dir(low)
+    rdir.mkdir(parents=True, exist_ok=True)
+    gdir = user_dir(low)
+    gdir.mkdir(parents=True, exist_ok=True)
+
+    def note(msg, **kw):
+        if progress:
+            progress("fetching", msg, **kw)
+
+    note(f"Fetching profile and game index for {username}...")
+    try:
+        profile = _get_json(f"{API}/player/{_slug(low)}")
+    except Exception as e:
+        raise RuntimeError(f"Chess.com user '{username}' not found ({e})")
+    try:
+        stats = _get_json(f"{API}/player/{_slug(low)}/stats")
+    except Exception:
+        stats = {}
+    try:
+        archives_raw = _get_json(f"{API}/player/{_slug(low)}/games/archives").get("archives", [])
+    except Exception as e:
+        cached = rdir / "archives.json"
+        archives_raw = None
+        if cached.exists():
+            try:
+                archives_raw = json.loads(cached.read_text(encoding="utf-8")).get("archives", [])
+            except Exception:
+                archives_raw = None
+            if archives_raw:
+                note("Could not refresh the archive list; using the cached list.")
+        if archives_raw is None:
+            raise RuntimeError(f"Could not list game archives for '{username}': {e}")
+    (rdir / "archives.json").write_text(json.dumps({"archives": archives_raw}, indent=1), encoding="utf-8")
+
+    archives = archive_months(archives_raw)  # [(YYYY-MM, url)] oldest -> newest
+    all_keys = [k for k, _ in archives]
+    url_by_key = dict(archives)
+    now_key = current_month()
+    now = time.time()
+
+    old_index, games_by_month, months_meta = _load_cache(low, rdir)
+    old_by_id = {g["id"]: g for g in (old_index.get("games") or []) if g.get("id")}
+    old_meta = old_index.get("meta") or {}
+    candidates, since_m, until_m = _candidate_months(all_keys, flt)
+
+    new_summaries: dict[str, list[dict]] = {}
+    new_meta: dict[str, dict] = {}
+    removed_ids: set[str] = set()
+    months_examined: list[str] = []
+    months_downloaded: list[str] = []
+    skipped_months: dict[str, str] = {}
+    matches: list[dict] = []
+    stopped_early = False
+    fetched_any = False
+
+    for pos, key in enumerate(candidates):
+        p = rdir / f"{key}.json"
+        ingested = key in months_meta
+        stale_current = _current_month_stale(key, p, now_key, now)
+        need_network = bool(refresh or stale_current or not p.exists())
+        downloaded = False
+        raw_changed = False
+
+        if need_network:
+            verb = "Refreshing" if p.exists() else "Fetching"
+            note(f"{verb} archive {key} ({pos + 1}/{len(candidates)} newest-first)",
+                 archive=key, archive_index=pos + 1, archive_total=len(candidates))
+            try:
+                fresh = _get_json(url_by_key[key])
+            except Exception as e:
+                if p.exists():
+                    note(f"Could not fetch {key} ({e}); using the local cached copy")
+                elif ingested:
+                    note(f"Could not fetch {key} ({e}); using cached games for this month")
+                else:
+                    note(f"Could not fetch {key}: {e}")
+                    skipped_months[key] = str(e)
+                    continue
+            else:
+                text = json.dumps(fresh)
+                try:
+                    old_text = p.read_text(encoding="utf-8") if p.exists() else None
+                except Exception:
+                    old_text = None
+                raw_changed = old_text != text
+                if raw_changed:
+                    p.write_text(text, encoding="utf-8")
+                downloaded = True
+                fetched_any = True
+                months_downloaded.append(key)
+                if pos < len(candidates) - 1:
+                    time.sleep(0.12)
+
+        if ingested and not raw_changed:
+            # Already indexed and unchanged (or the network refresh failed): reuse.
+            months_examined.append(key)
+            matches.extend(filters.filter_games(games_by_month.get(key, []), flt))
+            if cap and len(matches) >= cap:
+                stopped_early = True
+                break
+            continue
+
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as e:
+            if ingested:
+                note(f"Could not read archive {key} ({e}); using cached games for this month")
+                months_examined.append(key)
+                matches.extend(filters.filter_games(games_by_month.get(key, []), flt))
+                if cap and len(matches) >= cap:
+                    stopped_early = True
+                    break
+                continue
+            note(f"Could not read archive {key}: {e}")
+            skipped_months[key] = str(e)
+            continue
+
+        note(f"Indexing archive {key} ({len(data.get('games') or [])} games)")
+        old_ids = {g["id"] for g in games_by_month.get(key, [])}
+        summaries, mm, seen_ids = _ingest_archive(data, username, gdir, key, old_by_id)
+        new_summaries[key] = summaries
+        new_meta[key] = {**mm, "fetched_at": int(time.time()), "source": "download" if downloaded else "cache"}
+        removed_ids |= (old_ids - seen_ids)
+        months_examined.append(key)
+        matches.extend(filters.filter_games(summaries, flt))
+        if cap and len(matches) >= cap:
+            stopped_early = True
+            break
+
+    # ---- merge newly read months with the untouched parts of the cache ----
+    kept_meta = {k: v for k, v in months_meta.items() if k not in new_summaries}
+    merged_by_month: dict[str, list[dict]] = dict(games_by_month)
+    merged_by_month.update(new_summaries)
+    merged_meta: dict[str, dict] = {**kept_meta, **new_meta}
+
+    summaries_all: list[dict] = []
+    for k in sorted(merged_by_month):
+        summaries_all.extend(merged_by_month[k])
+    summaries_all.sort(key=lambda g: (g.get("end_time") or 0, str(g.get("id") or "")))
+    valid_ids = {g.get("id") for g in summaries_all}
+    for gid in removed_ids:
+        if gid and gid not in valid_ids:
+            try:
+                (gdir / f"{gid}.json").unlink()
+            except OSError:
+                pass
+
+    ingested_keys = sorted(merged_meta.keys())
+    missing_keys = [k for k in all_keys if k not in merged_meta]
+    skipped_total = 0
+    for m in merged_meta.values():
+        try:
+            skipped_total += int((m or {}).get("skipped_non_standard") or 0)
+        except Exception:
+            continue
+    if not skipped_total and old_meta.get("skipped_non_standard"):
+        skipped_total = int(old_meta.get("skipped_non_standard") or 0)
+    history_complete = not missing_keys
+
+    index = {
+        "username": username,
+        "updated_at": int(time.time()),
+        "games": summaries_all,
+        "stats": stats,
+        "meta": {
+            "joined": profile.get("joined"),
+            "followers": profile.get("followers"),
+            "country": profile.get("country"),
+            "name": profile.get("name"),
+            "skipped_non_standard": skipped_total,
+            "archives": len(all_keys),
+            "archive_fetched_new": fetched_any,
+            "archives_earliest": all_keys[0] if all_keys else None,
+            "archives_latest": all_keys[-1] if all_keys else None,
+            "months": merged_meta,
+            "cached_months": len(ingested_keys),
+            "cached_from": ingested_keys[0] if ingested_keys else None,
+            "cached_to": ingested_keys[-1] if ingested_keys else None,
+            "history_complete": history_complete,
+            "partial": not history_complete,
+        },
+    }
+    tmp = gdir / "index.json.tmp"
+    tmp.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(gdir / "index.json")
+
+    # ---- final selection: newest N matching games (ascending by end_time) ----
+    matches.sort(key=lambda g: (g.get("end_time") or 0, str(g.get("id") or "")))
+    matched_before_cap = len(matches)
+    selected = matches[-cap:] if cap else matches
+    records: list[dict] = []
+    for s in selected:
+        rec = load_game_record(low, s["id"])
+        if rec is not None:
+            records.append(rec)
+    missing_files = len(selected) - len(records)
+
+    if not candidates:
+        stop_reason = "no_archives"
+    elif stopped_early:
+        stop_reason = "max_games"
+    else:
+        stop_reason = "range_exhausted"
+
+    fetch_info = {
+        "archives_total": len(all_keys),
+        "archives_earliest": all_keys[0] if all_keys else None,
+        "archives_latest": all_keys[-1] if all_keys else None,
+        "cached_months": len(ingested_keys),
+        "history_complete": history_complete,
+        "months_examined": months_examined,
+        "months_downloaded": months_downloaded,
+        "months_ingested": list(new_summaries.keys()),
+        "months_skipped": skipped_months,
+        "stopped_early": stopped_early,
+        "stop_reason": stop_reason,
+        "matched_before_cap": matched_before_cap,
+        "selected": len(records),
+        "max_games": cap,
+        "filters": flt,
+        "range": {"since_month": since_m, "until_month": until_m},
+    }
+
+    if not candidates:
+        note("No monthly archives fall inside the selected date range.")
+    elif stopped_early:
+        note(f"Found {matched_before_cap} matching game(s) in {len(months_examined)} monthly archive(s) — "
+             f"stopped fetching early (newest {cap} selected).")
+    elif candidates:
+        note(f"Scanned {len(months_examined)} monthly archive(s) in range: {matched_before_cap} matching game(s), "
+             f"{len(months_downloaded)} archive(s) downloaded.")
+    if missing_files:
+        note(f"Warning: {missing_files} selected game file(s) were missing from the local cache.")
+    arch_total_label = str(len(all_keys)) if all_keys else "?"
+    note(f"Local cache: {len(summaries_all)} game(s) from {len(ingested_keys)}/{arch_total_label} monthly archive(s) "
+         f"({'partial history' if not history_complete else 'full history'}).")
+    note(f"Selected {len(records)} game(s) for analysis.")
+    return {
+        "username": username, "index": index, "records": records, "selected": selected,
+        "filters": flt, "fetch": fetch_info,
+    }
+
+
+def preview_fetch(
+    username: str,
+    *,
+    since=None,
+    until=None,
+    time_classes=None,
+    color=None,
+    rated_only: bool = False,
+    max_games: int | None = None,
+) -> dict:
+    """Describe what ``fetch_user_games`` would read and download for a selection.
+
+    Only the player profile and the archive listing are requested from
+    Chess.com; no monthly archive is downloaded. The result lists the cached
+    months that will be read and, when the local cache is not enough/complete,
+    which months will be processed or downloaded if the scan reaches them.
+    """
+    username = (username or "").strip()
+    if not username:
+        raise ValueError("Username is required")
+    low = username.lower()
+    flt, cap = _normalize_selection(since, until, time_classes, color, rated_only, max_games)
+    rdir = raw_dir(low)
+    profile, archives = _player_and_archives(low, rdir, allow_cached_archives=True)
+    all_keys = [k for k, _ in archives]
+    idx = load_index(low) or {}
+    _, games_by_month, months_meta = _load_cache(low, rdir)
+    candidates, since_m, until_m = _candidate_months(all_keys, flt)
+    now_key = current_month()
+    now = time.time()
+
+    def month_source(key: str) -> str:
+        if key in months_meta:
+            return "cached"
+        return "raw_cache" if (rdir / f"{key}.json").exists() else "download"
+
+    month_matches: dict[str, int] = {}
+    cached_matches_in_range = 0
+    for key in candidates:
+        if key in months_meta:
+            c = len(filters.filter_games(games_by_month.get(key, []), flt))
+            month_matches[key] = c
+            cached_matches_in_range += c
+
+    missing_ingested = [k for k in candidates if k not in months_meta]
+    raw_only = [k for k in missing_ingested if (rdir / f"{k}.json").exists()]
+    downloads_all = [k for k in missing_ingested if k not in raw_only]
+
+    result: dict = {
+        "username": username,
+        "display_name": profile.get("name") or username,
+        "avatar": profile.get("avatar"),
+        "archives_total": len(all_keys),
+        "archives_earliest": all_keys[0] if all_keys else None,
+        "archives_latest": all_keys[-1] if all_keys else None,
+        "cached_months_total": len(months_meta),
+        "cached_games_total": len(idx.get("games") or []),
+        "cached_matches_in_range": cached_matches_in_range,
+        "cached_months_in_range": len(candidates) - len(missing_ingested),
+        "range": {
+            "from": candidates[-1] if candidates else None,
+            "to": candidates[0] if candidates else None,
+            "months": len(candidates),
+            "since_month": since_m,
+            "until_month": until_m,
+        },
+        "cap": cap,
+        "full_history": cap is None and since_m is None and until_m is None,
+        "no_archives_in_range": len(candidates) == 0,
+    }
+
+    if cap is None:
+        # Every candidate month must be read; non-ingested ones get processed/downloaded.
+        cached_reads = [{"month": k, "matching": month_matches[k]} for k in candidates if k in months_meta]
+        result.update({
+            "mode": "range",
+            "cached_reads": cached_reads,
+            "prefix": [],
+            "prefix_matching": cached_matches_in_range,
+            "sufficient_from_cache": False,
+            "next_month": missing_ingested[0] if missing_ingested else None,
+            "next_source": month_source(missing_ingested[0]) if missing_ingested else None,
+            "remaining_months": len(missing_ingested),
+            "to_process": missing_ingested,
+            "to_process_from_raw_cache": raw_only,
+            "to_download": downloads_all,
+            "will_read_all_range": True,
+            "current_month_refresh": bool(
+                candidates and candidates[0] == now_key and _current_month_stale(now_key, rdir / f"{now_key}.json", now_key, now)
+            ),
+        })
+    else:
+        prefix: list[dict] = []
+        prefix_matching = 0
+        sufficient = False
+        next_month: str | None = None
+        for key in candidates:
+            if key not in months_meta:
+                next_month = key
+                break
+            c = month_matches.get(key, 0)
+            prefix.append({"month": key, "matching": c})
+            prefix_matching += c
+            if prefix_matching >= cap:
+                sufficient = True
+                break
+        else:
+            sufficient = prefix_matching >= cap
+        start = candidates.index(next_month) if next_month else len(candidates)
+        remaining = candidates[start:]
+        remaining_raw = [k for k in remaining if k in raw_only]
+        remaining_dl = [k for k in remaining if k not in months_meta and k not in raw_only]
+        result.update({
+            "mode": "cap",
+            "cached_reads": prefix,
+            "prefix": prefix,
+            "prefix_matching": prefix_matching,
+            "sufficient_from_cache": sufficient,
+            "next_month": next_month,
+            "next_source": month_source(next_month) if next_month else None,
+            "remaining_months": len(remaining),
+            "to_process": remaining,
+            "to_process_from_raw_cache": remaining_raw,
+            "to_download": remaining_dl,
+            "will_read_all_range": False,
+            "available_matching_in_range": None if remaining else cached_matches_in_range,
+            "current_month_refresh": bool(
+                next_month == now_key and _current_month_stale(now_key, rdir / f"{now_key}.json", now_key, now)
+            ),
+        })
+    return result

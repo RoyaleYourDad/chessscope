@@ -37,8 +37,56 @@ def _cancel_requested(job_id: str) -> bool:
     with _jobs_lock:
         return job_id in _cancel_jobs
 _profile_cache: dict[str, tuple] = {}
+_preview_cache: dict[str, tuple] = {}
 _cache_lock = threading.Lock()
 _active_job: str | None = None
+
+
+def _bool_param(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+def _selection_from_body(body: dict) -> tuple[dict, int | None]:
+    """Validate the game-selection fields shared by /api/analyze and /api/fetch/preview."""
+    raw_max = body.get("max_games")
+    max_games: int | None = None
+    if raw_max not in (None, ""):
+        if isinstance(raw_max, bool):
+            raise ValueError("Max games must be a positive whole number.")
+        try:
+            max_games = int(raw_max)
+        except (TypeError, ValueError):
+            raise ValueError("Max games must be a positive whole number.")
+        if max_games < 1:
+            raise ValueError("Max games must be at least 1.")
+        if max_games > 100000:
+            raise ValueError("Max games is too large (limit 100,000).")
+    for key, label in (("since", "start date"), ("until", "end date")):
+        val = body.get(key)
+        if val not in (None, "") and filters.parse_date(val) is None:
+            raise ValueError(f"Invalid {label}: {val!r}. Use YYYY-MM-DD or an ISO timestamp.")
+    since = filters.parse_date(body.get("since"), end_of_day=False)
+    until = filters.parse_date(body.get("until"), end_of_day=True)
+    if since is not None and until is not None and since > until:
+        raise ValueError("The start date must be before the end date.")
+    raw_tcs = body.get("time_classes")
+    if isinstance(raw_tcs, str):
+        raw_tcs = [t.strip() for t in raw_tcs.split(",") if t.strip()]
+    tcs: list[str] = []
+    for t in (raw_tcs or []):
+        name = str(t).strip().lower()
+        if not name or name == "all":
+            continue
+        if name not in ("bullet", "blitz", "rapid", "daily"):
+            raise ValueError(f"Unknown time class '{t}'. Use bullet, blitz, rapid or daily.")
+        tcs.append(name)
+    flt = filters.normalize_filters(
+        since=since, until=until, time_classes=tcs, color=body.get("color"),
+        rated_only=_bool_param(body.get("rated_only")),
+    )
+    return flt, max_games
 
 
 # ----------------------------------------------------------------------------
@@ -111,25 +159,36 @@ def _run_job(job_id: str, username: str, preset: str, flt: dict, refresh: bool, 
         set_job(status="running", phase="fetching", message=f"Loading games for {username}...", started_at=int(time.time()))
         if _cancel_requested(job_id):
             raise _JobCancelled()
-        data = fetch.fetch_user_games(username, progress=on_fetch, refresh=False)
+        data = fetch.fetch_user_games(
+            username, progress=on_fetch, refresh=False,
+            since=flt.get("since"), until=flt.get("until"),
+            time_classes=flt.get("time_classes"), color=flt.get("color"),
+            rated_only=bool(flt.get("rated_only")), max_games=max_games,
+        )
         if _cancel_requested(job_id):
             raise _JobCancelled()
-        idx = data["index"]
-        # Persist the chess.com stats used in profiles as well.
-        meta_games = idx["games"]
-        # Analysis game selection uses filters on the games; profile filters = same.
-        selected = filters.filter_games(meta_games, flt)
-        game_ids = {g["id"] for g in selected}
-        records = [r for r in data["records"] if r["id"] in game_ids]
+        with _cache_lock:
+            _preview_cache.clear()
+        # The fetch returns exactly the selected games (filters + newest max_games applied).
+        finfo = data.get("fetch") or {}
+        records = data["records"]
         records.sort(key=lambda r: r.get("end_time") or 0)
-        if max_games:
-            records = records[-max_games:]  # most recent N
         job["progress"] = {"done": 0, "total": len(records), "failed": 0, "elapsed": 0.0, "eta_seconds": None}
         if not records:
+            if finfo.get("stop_reason") == "no_archives":
+                raise RuntimeError("No monthly archives fall inside the selected date range.")
+            if finfo.get("months_skipped") and not finfo.get("months_examined"):
+                raise RuntimeError("Could not download the needed monthly archives from Chess.com. Check your connection and try again.")
             raise RuntimeError("No games matched the selected filters.")
         preset_info = config.PRESETS[preset]
-        _log(job, f"Selected {len(records)} games ({filters.filter_label(flt)}); preset {preset}: base d{preset_info['base_depth']} -> critical d{preset_info['critical_depth']}")
-        set_job(phase="analyzing", message=f"Starting analysis of {len(records)} games...", preset=preset)
+        examined = len(finfo.get("months_examined") or [])
+        downloaded = len(finfo.get("months_downloaded") or [])
+        _log(job, f"Fetched {examined} monthly archive(s) ({downloaded} downloaded, "
+                  f"{finfo.get('cached_months', '?')}/{finfo.get('archives_total', '?')} cached locally); "
+                  f"{finfo.get('matched_before_cap', len(records))} matching, {len(records)} selected "
+                  f"({filters.filter_label(flt)}{f', newest {max_games}' if max_games else ''}); "
+                  f"preset {preset}: base d{preset_info['base_depth']} -> critical d{preset_info['critical_depth']}")
+        set_job(phase="analyzing", message=f"Starting analysis of {len(records)} games...", preset=preset, fetch=finfo)
         result = run_analysis(username, records, preset, workers=workers, refresh=refresh, progress=on_analysis, should_stop=lambda: _cancel_requested(job_id))
         if result["failed"]:
             _log(job, f"{len(result['failed'])} games failed to analyze", "warn")
@@ -421,7 +480,12 @@ class Handler(BaseHTTPRequestHandler):
                                 idx = json.loads(idxp.read_text(encoding="utf-8"))
                                 adir = analysis_dir(idx.get("username", d.name))
                                 analyzed = len(list(adir.glob("*.json"))) if adir.exists() else 0
-                                users.append({"username": idx.get("username", d.name), "games": len(idx.get("games", [])), "analyzed": analyzed, "updated_at": idx.get("updated_at")})
+                                cov = fetch.archive_coverage(idx)
+                                users.append({
+                                    "username": idx.get("username", d.name), "games": len(idx.get("games", [])),
+                                    "analyzed": analyzed, "updated_at": idx.get("updated_at"),
+                                    "cached_months": cov["cached_months"], "archives": cov["archives"], "partial": cov["partial"],
+                                })
                             except Exception:
                                 continue
                 return self._json({"users": users})
@@ -615,6 +679,33 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 t.start()
                 return self._json({"job_id": job_id, "job": job, "token": token}, 202)
+            if path == "/api/fetch/preview":
+                username = str(body.get("username") or "").strip()
+                if not USER_RE.match(username):
+                    return self._err(400, "Enter a valid Chess.com username (letters, numbers, _ or -).")
+                try:
+                    flt, max_games = _selection_from_body(body)
+                except ValueError as e:
+                    return self._err(400, str(e))
+                key = (username.lower(), json.dumps(flt, sort_keys=True), max_games)
+                now = time.time()
+                with _cache_lock:
+                    hit = _preview_cache.get(key)
+                if hit and now - hit[0] < 20:
+                    return self._json(hit[1])
+                try:
+                    plan = fetch.preview_fetch(
+                        username, since=flt.get("since"), until=flt.get("until"),
+                        time_classes=flt.get("time_classes"), color=flt.get("color"),
+                        rated_only=bool(flt.get("rated_only")), max_games=max_games,
+                    )
+                except (RuntimeError, ValueError) as e:
+                    return self._err(400, str(e))
+                with _cache_lock:
+                    if len(_preview_cache) > 32:
+                        _preview_cache.clear()
+                    _preview_cache[key] = (now, plan)
+                return self._json(plan)
             if path == "/api/analyze":
                 username = str(body.get("username") or "").strip()
                 if not USER_RE.match(username):
@@ -627,16 +718,11 @@ class Handler(BaseHTTPRequestHandler):
                     workers = int(workers) if workers else None
                 except Exception:
                     workers = None
-                max_games = body.get("max_games")
                 try:
-                    max_games = int(max_games) if max_games else None
-                except Exception:
-                    max_games = None
-                flt = filters.normalize_filters(
-                    since=body.get("since"), until=body.get("until"),
-                    time_classes=body.get("time_classes"), color=body.get("color"),
-                    rated_only=bool(body.get("rated_only")),
-                )
+                    flt, max_games = _selection_from_body(body)
+                except ValueError as e:
+                    return self._err(400, str(e))
+                refresh = _bool_param(body.get("refresh"))
                 with _jobs_lock:
                     active = _jobs.get(_active_job, {}) if _active_job else {}
                     if active.get("status") in ("running", "queued"):
@@ -644,7 +730,7 @@ class Handler(BaseHTTPRequestHandler):
                     job_id = uuid.uuid4().hex[:12]
                     job = {
                         "job_id": job_id, "username": username, "preset": preset, "filters": flt,
-                        "refresh": bool(body.get("refresh")), "workers": workers, "max_games": max_games,
+                        "refresh": refresh, "workers": workers, "max_games": max_games,
                         "status": "queued", "phase": "queued", "message": "Queued...", "progress": {},
                         "created_at": int(time.time()), "updated_at": int(time.time()), "logs": [],
                     }
@@ -652,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                     _active_job = job_id
                     _save_job(job)
                 t = threading.Thread(
-                    target=_run_job, args=(job_id, username, preset, flt, bool(body.get("refresh")), workers, max_games),
+                    target=_run_job, args=(job_id, username, preset, flt, refresh, workers, max_games),
                     daemon=True, name=f"job-{job_id}",
                 )
                 t.start()

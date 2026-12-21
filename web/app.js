@@ -13,7 +13,7 @@ const S = {
   tab:localStorage.getItem("cs_tab")||"overview",
   profile:null, games:null, job:null, jobPoller:null, jobHidden:false,
   custom:null, customJob:null, customJobPoller:null, customJobHidden:false, customJobToken:null,
-  filters:loadFilters(), setup:{preset:"deep",tcs:[],color:"all"},
+  filters:loadFilters(), setup:{preset:"deep",tcs:[],color:"all",rated:true,period:"all",since:"",until:"",maxGames:"50",advanced:false,refresh:false},
   gamesView:{result:"all",timeClass:"all",opening:"all",search:"",analyzedOnly:false,sort:"date_desc",limit:100},
   openingColor:"all", galleryFilter:"all",
   viewer:null, pz:null, play:null, playModel:null, playBusy:false, reportMd:null, reportKey:null,
@@ -226,6 +226,9 @@ function filterLabelFromServer(flt){
   if(flt.color&&flt.color!=="all")parts.push(flt.color);
   if(flt.rated_only)parts.push("rated only");
   return parts.join(" ")||"all games";
+}
+function jobScopeLabel(j){
+  return filterLabelFromServer(j&&j.filters)+(j&&j.max_games?" · newest "+fmtInt(j.max_games):"");
 }
 
 /* ==========================================================================
@@ -442,13 +445,14 @@ function updateScopeInfo(){
   flt.classList.toggle("disabled",!!S.demo);
   if(S.demo&&S.profile){el.innerHTML=`<div class="scope-title">${esc(S.profile.meta.username)} <span class="pill pill-amber">Demo dataset</span></div><div class="scope-sub">Seeded classic games · filters disabled · start the server for real analysis</div>`;return;}
   if(S.job&&(S.job.status==="running"||S.job.status==="queued")&&!S.jobHidden){
-    el.innerHTML=`<div class="scope-title">Analyzing ${esc(S.job.username)}</div><div class="scope-sub">${esc(filterLabelFromServer(S.job.filters))}</div>`;return;}
+    el.innerHTML=`<div class="scope-title">Analyzing ${esc(S.job.username)}</div><div class="scope-sub">${esc(jobScopeLabel(S.job))}</div>`;return;}
   if(S.customJob&&(S.customJob.status==="running"||S.customJob.status==="queued")&&!S.customJobHidden){
     const cp=presetInfo()[S.customJob.preset]||{label:S.customJob.preset};
     el.innerHTML=`<div class="scope-title">One-off PGN <span class="pill pill-blue">${esc(cp.label||S.customJob.preset)}</span></div><div class="scope-sub">${esc(S.customJob.white||S.customJob.username||"Game")} vs ${esc(S.customJob.black||"")} · analysing ${esc(S.customJob.user_color==="black"?"Black":"White")}'s side</div>`;return;}
   if(!S.profile){el.innerHTML=`<div class="scope-title">Deep Chess.com analysis</div><div class="scope-sub">Local Stockfish · 15-skill profile · training plan</div>`;return;}
   const m=S.profile.meta;
-  el.innerHTML=`<div class="scope-title">${esc(m.username)} <span class="pill">${esc(m.filter_label)}</span></div>
+  const partial=m.history_complete===false?` <span class="pill pill-amber" title="Only the monthly archives needed for your selections are cached locally — the full Chess.com history was not downloaded">partial history · ${fmtInt(m.cached_months)}/${fmtInt(m.archives_total)} months cached</span>`:"";
+  el.innerHTML=`<div class="scope-title">${esc(m.username)} <span class="pill">${esc(m.filter_label)}</span>${partial}</div>
   <div class="scope-sub">${m.games_analyzed}/${m.games_selected} games · ${fmtInt(m.user_moves_analyzed)} moves · ${esc(m.engine)} d${(m.base_depths||[]).join("/d")||"?"}→d${(m.critical_depths||[]).join("/d")||"?"} · ${esc(m.date_from||"?")} → ${esc(m.date_to||"?")}</div>`;
 }
 function updateJobChip(){
@@ -521,7 +525,10 @@ async function loadProfileForUser(initial=false){
     loadSolved();updateUserChip();updateScopeInfo();
     if(!VIEWS[S.tab])S.tab="overview";
     updateNav();renderView();loadGamesList();
-    if(profile.meta.analysis_coverage<1)setBanner(`Analysis coverage is ${(100*profile.meta.analysis_coverage).toFixed(0)}% of the selected games. <button class="btn btn-sm btn-soft" style="margin-left:8px" onclick="openAnalysisModal()">Analyze remaining</button>`,"warn");
+    if(profile.meta.analysis_coverage<1){
+      const sel=Number(profile.meta.games_selected)||0,an=Number(profile.meta.games_analyzed)||0;
+      setBanner(`Analysis coverage: ${an} of ${sel} cached games matching these filters are analyzed (${(100*profile.meta.analysis_coverage).toFixed(0)}%) — ${sel-an} more are already cached. <button class="btn btn-sm btn-soft" style="margin-left:8px" onclick="openAnalysisModal({fromFilters:true,maxGames:${sel}})">Analyze remaining</button>`,"warn");
+    }
     else setBanner("");
   }else{
     S.profile=null;S.games=null;S.pz=null;setBanner("");
@@ -594,31 +601,75 @@ function setupFormHtml(){
   const cards=order.filter(k=>presets[k]).map(k=>{const p=presets[k];
     return `<button type="button" class="preset-card ${S.setup.preset===k?"active":""}" data-preset="${k}" onclick="selectPreset('${k}',this)">
       <div class="preset-name">${esc(p.label)}</div><div class="preset-depth">d${p.base_depth} → d${p.critical_depth}</div><div class="preset-desc">${esc(p.desc||"")}</div></button>`;}).join("");
+  const st=S.setup;
+  const maxVal=st.maxGames==null?"":String(st.maxGames);
+  const countChips=[["10","10"],["25","25"],["50","50"],["100","100"],["250","250"],["","All"]].map(([v,l])=>
+    `<button type="button" class="chip ${maxVal===v?"active":""}" data-count="${v}" onclick="pickSetupCount(this)" title="${v?`Analyze the last ${v} matching games`:"Analyze all matching games in scope"}">${l}</button>`).join("");
+  const period=["all","30","90","365","custom"].includes(st.period)?st.period:"all";
+  const advHidden=st.advanced?"":"hidden";
   return `
   <div class="setup-row">
     <div class="field">
       <label class="fl" for="setupUser">Chess.com username</label>
-      <input class="input" id="setupUser" type="text" placeholder="e.g. magnuscarlsen" value="${esc(S.user==="DemoPlayer"?"":S.user||"")}" autocomplete="off" spellcheck="false" />
+      <input class="input" id="setupUser" type="text" placeholder="e.g. magnuscarlsen" value="${esc(S.user==="DemoPlayer"?"":S.user||"")}" autocomplete="off" spellcheck="false" oninput="onSetupInput(this)" />
       <div class="setup-opts">
-        <div class="chip-group" id="setupTC" title="Time controls (none = all)">
-          ${["bullet","blitz","rapid","daily"].map(tc=>`<button type="button" class="chip ${S.setup.tcs.includes(tc)?"active":""}" data-tc="${tc}" onclick="toggleSetupTc(this)">${tc[0].toUpperCase()+tc.slice(1)}</button>`).join("")}
-        </div>
-        <select class="ctl" id="setupColor"><option value="all">Both colours</option><option value="white" ${S.setup.color==="white"?"selected":""}>White only</option><option value="black" ${S.setup.color==="black"?"selected":""}>Black only</option></select>
+        <span class="small muted">Max recent games</span>
+        <input class="ctl setup-max" id="setupMaxGames" type="number" min="1" step="1" placeholder="All" value="${esc(maxVal)}" title="Only analyze the newest N matching games. Leave empty to analyze every matching game." oninput="onSetupMaxInput(this)" />
+        <div class="chip-group setup-count-chips" id="setupCountChips" title="Quick pick for max recent games">${countChips}</div>
       </div>
       <div class="setup-opts">
-        <select class="ctl" id="setupPeriod" onchange="$('#setupSince').classList.toggle('hidden',this.value!=='custom');$('#setupUntil').classList.toggle('hidden',this.value!=='custom')">
-          <option value="all">All time</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="365">Last 12 months</option><option value="custom">Custom dates…</option>
+        <select class="ctl" id="setupPeriod" onchange="onSetupPeriodChange(this)" title="Time period">
+          <option value="all" ${period==="all"?"selected":""}>All time</option>
+          <option value="30" ${period==="30"?"selected":""}>Last 30 days</option>
+          <option value="90" ${period==="90"?"selected":""}>Last 90 days</option>
+          <option value="365" ${period==="365"?"selected":""}>Last 12 months</option>
+          <option value="custom" ${period==="custom"?"selected":""}>Custom dates…</option>
         </select>
-        <input type="date" id="setupSince" class="ctl ctl-date hidden" title="From" />
-        <input type="date" id="setupUntil" class="ctl ctl-date hidden" title="To" />
-        <input class="ctl" id="setupMaxGames" type="number" min="1" placeholder="Max recent games" style="width:150px" title="Optional cap" />
-        <label class="ctl-check"><input type="checkbox" id="setupRated" checked /><span>Rated only</span></label>
+        <span class="small muted">Newest games are fetched first — older months are only downloaded if needed.</span>
       </div>
+      <div class="setup-adv-bar">
+        <button type="button" class="btn btn-ghost btn-sm" id="btnSetupAdvanced" onclick="toggleSetupAdvanced(this)" aria-expanded="${st.advanced?"true":"false"}">Advanced mode ${st.advanced?"▴":"▾"}</button>
+        <span class="small muted" id="setupAdvSummary"></span>
+      </div>
+      <div id="setupAdvanced" class="setup-advanced ${advHidden}">
+        <div class="adv-grid">
+          <div>
+            <label class="fl" for="setupSince">From date <span class="muted">UTC · optional</span></label>
+            <input type="date" id="setupSince" class="ctl ctl-date" value="${esc(st.since||"")}" onchange="onSetupDateChange(this)" />
+          </div>
+          <div>
+            <label class="fl" for="setupUntil">To date <span class="muted">UTC · optional</span></label>
+            <input type="date" id="setupUntil" class="ctl ctl-date" value="${esc(st.until||"")}" onchange="onSetupDateChange(this)" />
+          </div>
+        </div>
+        <div class="adv-row">
+          <div>
+            <div class="fl">Time controls <span class="muted">none = all</span></div>
+            <div class="chip-group" id="setupTC" title="Time controls (none = all)">
+              ${["bullet","blitz","rapid","daily"].map(tc=>`<button type="button" class="chip ${st.tcs.includes(tc)?"active":""}" data-tc="${tc}" onclick="toggleSetupTc(this)">${tc[0].toUpperCase()+tc.slice(1)}</button>`).join("")}
+            </div>
+          </div>
+          <div>
+            <label class="fl" for="setupColor">Colour</label>
+            <select class="ctl" id="setupColor" onchange="onSetupInput(this)" style="width:100%">
+              <option value="all" ${st.color==="all"?"selected":""}>Both colours</option>
+              <option value="white" ${st.color==="white"?"selected":""}>White only</option>
+              <option value="black" ${st.color==="black"?"selected":""}>Black only</option>
+            </select>
+          </div>
+        </div>
+        <div class="adv-checks">
+          <label class="ctl-check"><input type="checkbox" id="setupRated" ${st.rated!==false?"checked":""} onchange="onSetupInput(this)" /><span>Rated only</span></label>
+          <label class="ctl-check" title="Ignore cached engine results and analyze every selected game again"><input type="checkbox" id="setupRefresh" ${st.refresh?"checked":""} onchange="onSetupInput(this)" /><span>Re-analyze games even if already analyzed</span></label>
+        </div>
+        <div class="small muted">Picking a date switches the period to custom (UTC, inclusive). <a href="#" onclick="event.preventDefault();resetSetupScope(this)">Reset scope filters</a></div>
+      </div>
+      <div id="setupPlan" class="setup-plan"><div class="setup-plan-idle">Enter a Chess.com username to preview how many monthly archives will be fetched.</div></div>
     </div>
     <div class="field">
       <label class="fl">Analysis depth</label>
       <div class="preset-grid" id="presetGrid">${cards}</div>
-      <div class="small muted mt12">Every position is evaluated locally by Stockfish; critical moments are re-checked deeper with 3 lines. A full history can take several minutes — the job keeps running if you close the tab.</div>
+      <div class="small muted mt12">Every position is evaluated locally by Stockfish; critical moments are re-checked deeper with 3 lines. Only the monthly archives needed for your selection are fetched, newest first — asking for the last 50 games of a 10,000-game account downloads just the newest month or two, not the full history.</div>
     </div>
   </div>
   <div class="mt16" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -628,7 +679,187 @@ function setupFormHtml(){
   <div id="setupError" class="callout callout-bad mt12 hidden"></div>`;
 }
 function selectPreset(name,el){S.setup.preset=name;const root=el.closest(".setup-card")||el.closest(".modal-card")||document;$$(".preset-card",root).forEach(c=>c.classList.toggle("active",c.dataset.preset===name));}
-function toggleSetupTc(el){const tc=el.dataset.tc;S.setup.tcs=S.setup.tcs.includes(tc)?S.setup.tcs.filter(x=>x!==tc):[...S.setup.tcs,tc];el.classList.toggle("active",S.setup.tcs.includes(tc));}
+function setupRoot(el){return (el&&el.closest&&el.closest(".setup-card"))||(el&&el.nodeType===1&&el.classList.contains("setup-card")?el:null)||document;}
+function updateSetupAdvancedUi(root){
+  root=root&&root.querySelector?root:document;
+  const q=s=>$(s,root);
+  const mg=q("#setupMaxGames"),cur=mg?String(mg.value).trim():"";
+  $$("#setupCountChips .chip",root).forEach(c=>c.classList.toggle("active",(c.dataset.count||"")===cur));
+  const sum=q("#setupAdvSummary");
+  if(sum){
+    const parts=[],tcs=S.setup.tcs||[];
+    if(tcs.length)parts.push(tcs.map(t=>t[0].toUpperCase()+t.slice(1)).join(" + "));
+    const col=(q("#setupColor")||{}).value||"all";if(col!=="all")parts.push(col==="white"?"White only":"Black only");
+    if(!(q("#setupRated")||{checked:true}).checked)parts.push("unrated included");
+    if(((q("#setupPeriod")||{}).value||"all")==="custom"){const s=(q("#setupSince")||{}).value,u=(q("#setupUntil")||{}).value;parts.push("dates "+(s||"…")+" → "+(u||"…"));}
+    if((q("#setupRefresh")||{}).checked)parts.push("re-analyze cached");
+    sum.textContent=parts.length?"Active scope: "+parts.join(" · "):"";
+  }
+}
+function syncSetupState(root){
+  root=root&&root.querySelector?root:document;
+  const q=s=>$(s,root);
+  const tcRoot=q("#setupTC");if(tcRoot)S.setup.tcs=$$(".chip.active",tcRoot).map(c=>c.dataset.tc).filter(Boolean);
+  const per=q("#setupPeriod");if(per)S.setup.period=per.value;
+  const mg=q("#setupMaxGames");if(mg)S.setup.maxGames=mg.value;
+  const col=q("#setupColor");if(col)S.setup.color=col.value;
+  const rated=q("#setupRated");if(rated)S.setup.rated=!!rated.checked;
+  const ref=q("#setupRefresh");if(ref)S.setup.refresh=!!ref.checked;
+  const since=q("#setupSince");if(since)S.setup.since=since.value;
+  const until=q("#setupUntil");if(until)S.setup.until=until.value;
+  updateSetupAdvancedUi(root);
+}
+function onSetupInput(el){const root=setupRoot(el);syncSetupState(root);queueSetupPlan(root);}
+function onSetupMaxInput(el){
+  const root=setupRoot(el);S.setup.maxGames=el.value;
+  const cur=String(el.value).trim(),chips=$("#setupCountChips",root);
+  if(chips)$$(".chip[data-count]",chips).forEach(c=>c.classList.toggle("active",(c.dataset.count||"")===cur));
+  queueSetupPlan(root);
+}
+function pickSetupCount(el){
+  const root=setupRoot(el),mg=$("#setupMaxGames",root);if(mg)mg.value=el.dataset.count||"";
+  S.setup.maxGames=mg?mg.value:"";
+  updateSetupAdvancedUi(root);queueSetupPlan(root);
+}
+function toggleSetupAdvanced(el){
+  const root=setupRoot(el),panel=$("#setupAdvanced",root);if(!panel)return;
+  const show=panel.classList.contains("hidden");
+  panel.classList.toggle("hidden",!show);S.setup.advanced=show;
+  if(el){el.setAttribute("aria-expanded",show?"true":"false");el.innerHTML="Advanced mode "+(show?"▴":"▾");}
+}
+function onSetupPeriodChange(el){
+  const root=setupRoot(el),v=el.value,panel=$("#setupAdvanced",root);
+  S.setup.period=v;
+  if(v==="custom"){
+    if(panel&&panel.classList.contains("hidden"))toggleSetupAdvanced($("#btnSetupAdvanced",root));
+    const s=$("#setupSince",root);
+    if(s)setTimeout(()=>{try{s.focus();if(s.showPicker)s.showPicker();}catch(e){}},30);
+  }else{
+    const s=$("#setupSince",root),u=$("#setupUntil",root);if(s)s.value="";if(u)u.value="";S.setup.since="";S.setup.until="";
+  }
+  updateSetupAdvancedUi(root);queueSetupPlan(root);
+}
+function onSetupDateChange(el){
+  const root=setupRoot(el),s=$("#setupSince",root),u=$("#setupUntil",root),per=$("#setupPeriod",root);
+  if(per){if((s&&s.value)||(u&&u.value))per.value="custom";else if(per.value==="custom")per.value="all";}
+  syncSetupState(root);queueSetupPlan(root);
+}
+function resetSetupScope(el){
+  const root=setupRoot(el);
+  S.setup.tcs=[];S.setup.color="all";S.setup.rated=true;S.setup.refresh=false;S.setup.period="all";S.setup.since="";S.setup.until="";
+  $$("#setupTC .chip",root).forEach(c=>c.classList.remove("active"));
+  const setv=(sel,v)=>{const e=$(sel,root);if(e)e.value=v;};
+  setv("#setupColor","all");setv("#setupPeriod","all");setv("#setupSince","");setv("#setupUntil","");
+  const rated=$("#setupRated",root);if(rated)rated.checked=true;
+  const ref=$("#setupRefresh",root);if(ref)ref.checked=false;
+  syncSetupState(root);queueSetupPlan(root);
+}
+function toggleSetupTc(el){
+  const tc=el.dataset.tc;S.setup.tcs=S.setup.tcs.includes(tc)?S.setup.tcs.filter(x=>x!==tc):[...S.setup.tcs,tc];
+  el.classList.toggle("active",S.setup.tcs.includes(tc));
+  const root=setupRoot(el);updateSetupAdvancedUi(root);queueSetupPlan(root);
+}
+/* ---- scope preview: ask the server what a selection would fetch (no archives downloaded) ---- */
+let _setupPlanTimer=null,_setupPlanSeq=0;
+function readSetupScope(root){
+  root=root&&root.querySelector?root:document;
+  const q=s=>$(s,root);
+  const username=(((q("#setupUser")||{}).value)||"").trim();
+  const rawMax=(((q("#setupMaxGames")||{}).value)||"").trim();
+  let max_games=null;
+  if(rawMax!==""){const n=Number(rawMax);max_games=(Number.isFinite(n)&&n>0)?Math.floor(n):rawMax;}
+  const period=(q("#setupPeriod")||{}).value||"all";
+  const tcRoot=q("#setupTC");
+  const tcs=tcRoot?$$(".chip.active",tcRoot).map(c=>c.dataset.tc).filter(Boolean):[...(S.setup.tcs||[])];
+  const scope={
+    username,preset:S.setup.preset,time_classes:tcs,color:(q("#setupColor")||{}).value||"all",
+    max_games,rated_only:!!(q("#setupRated")||{checked:true}).checked,refresh:!!(q("#setupRefresh")||{checked:false}).checked,
+    since:null,until:null,
+  };
+  if(["30","90","365"].includes(period))scope.since=Math.floor(Date.now()/1000-Number(period)*86400);
+  else if(period==="custom"){const s=(q("#setupSince")||{}).value,u=(q("#setupUntil")||{}).value;if(s)scope.since=s;if(u)scope.until=u;}
+  return scope;
+}
+function validateSetupScope(scope){
+  if(!/^[A-Za-z0-9_-]{1,40}$/.test(scope.username))return"Enter a valid Chess.com username (letters, numbers, _ or -).";
+  if(scope.max_games!=null){
+    if(typeof scope.max_games!=="number"||!Number.isInteger(scope.max_games)||scope.max_games<1)return"Max recent games must be a positive whole number (or leave it empty for all matching games).";
+    if(scope.max_games>100000)return"Max recent games is too large (limit 100,000).";
+  }
+  if(scope.since&&scope.until&&/^\d{4}-\d{2}-\d{2}$/.test(String(scope.since))&&/^\d{4}-\d{2}-\d{2}$/.test(String(scope.until))&&String(scope.since)>String(scope.until))return"The start date must be before the end date.";
+  return null;
+}
+function queueSetupPlan(root){
+  if(_setupPlanTimer)clearTimeout(_setupPlanTimer);
+  const seq=++_setupPlanSeq;
+  _setupPlanTimer=setTimeout(()=>refreshSetupPlan(root,seq),380);
+}
+async function refreshSetupPlan(root,seq){
+  if(S.demo||S.offline)return;
+  if(root&&root.nodeType===1&&!root.isConnected)return;
+  if(!root||root.nodeType!==1)root=document;
+  if(seq!==_setupPlanSeq)return;
+  const planEl=$("#setupPlan",root);if(!planEl)return;
+  const scope=readSetupScope(root);
+  if(!scope.username){planEl.innerHTML=`<div class="setup-plan-idle">Enter a Chess.com username to preview how many monthly archives will be fetched.</div>`;return;}
+  const bad=validateSetupScope(scope);
+  if(bad){planEl.innerHTML=`<div class="setup-plan-err">${esc(bad)}</div>`;return;}
+  planEl.innerHTML=`<div class="setup-plan-idle"><span class="spinner"></span> Checking which monthly archives are needed…</div>`;
+  try{
+    const payload={username:scope.username,time_classes:scope.time_classes,color:scope.color,max_games:scope.max_games,rated_only:scope.rated_only};
+    if(scope.since!=null)payload.since=scope.since;
+    if(scope.until!=null)payload.until=scope.until;
+    const plan=await api("/api/fetch/preview",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+    if(seq!==_setupPlanSeq)return;
+    if(root.nodeType===1&&!root.isConnected)return;
+    const el=$("#setupPlan",root);if(el)el.innerHTML=setupPlanHtml(plan,scope);
+  }catch(e){
+    if(seq!==_setupPlanSeq)return;
+    const el=$("#setupPlan",root);if(el)el.innerHTML=`<div class="setup-plan-err">${esc(e.message||"Could not preview this scope.")}</div>`;
+  }
+}
+function setupPlanHtml(plan,scope){
+  const total=Number(plan.archives_total)||0,rng=plan.range||{},cap=plan.cap;
+  const dl=(plan.to_download||[]).length,raw=(plan.to_process_from_raw_cache||[]).length,months=Number(rng.months)||0;
+  const uname=String(plan.username||"");
+  const dname=plan.display_name&&String(plan.display_name).toLowerCase()!==uname.toLowerCase()?`${esc(plan.display_name)} <span class="muted">@${esc(uname)}</span>`:esc(uname);
+  const head=`<div class="sp-head"><b>${dname}</b>
+    <span class="pill">${fmtInt(total)} monthly archive${total===1?"":"s"}${total&&plan.archives_earliest?` · ${esc(plan.archives_earliest)} → ${esc(plan.archives_latest)}`:""}</span>
+    ${Number(plan.cached_months_total)>0?`<span class="pill pill-green">${fmtInt(plan.cached_months_total)} cached${plan.cached_games_total?` · ${fmtInt(plan.cached_games_total)} games`:""}</span>`:`<span class="pill">Nothing cached yet</span>`}</div>`;
+  if(plan.no_archives_in_range||!months){
+    return `${head}<div class="callout callout-bad mt8">No monthly archives fall inside the selected date range${total?` — this player's history spans ${esc(plan.archives_earliest)} → ${esc(plan.archives_latest)}`:""}.</div>`;
+  }
+  const dateTxt=(scope&&scope.since&&scope.until&&/^\d{4}-\d{2}-\d{2}$/.test(String(scope.since))&&/^\d{4}-\d{2}-\d{2}$/.test(String(scope.until)))?` · dates ${esc(scope.since)} → ${esc(scope.until)}`:"";
+  const rangeLine=`<div class="sp-sub">Selected window: <b>${esc(rng.from||"?")} → ${esc(rng.to||"?")}</b> · ${fmtInt(months)} monthly archive${months===1?"":"s"}${dateTxt}</div>`;
+  let body="";
+  if(cap){
+    if(plan.sufficient_from_cache){
+      body=`<div class="callout callout-good mt8"><b>No downloads needed.</b> ${fmtInt(plan.prefix_matching)} matching game(s) are already cached in the newest ${(plan.prefix||[]).length} month(s) — the newest ${fmtInt(cap)} will be analyzed.</div>`;
+    }else if(plan.available_matching_in_range!=null){
+      body=`<div class="callout callout-info mt8"><b>No downloads needed.</b> Only ${fmtInt(plan.available_matching_in_range)} matching game(s) exist in this window (fewer than the requested ${fmtInt(cap)}); all of them will be analyzed.</div>`;
+    }else{
+      const bits=[];
+      if((plan.prefix||[]).length)bits.push(`${fmtInt(plan.prefix_matching)} matching game(s) already cached in the newest ${(plan.prefix||[]).length} month(s)`);
+      bits.push(`scans up to ${fmtInt(plan.remaining_months)} month(s) newest-first, starting at <b>${esc(plan.next_month||"?")}</b>, and stops as soon as ${fmtInt(cap)} matching games are found`);
+      let dlTxt=dl?`At most ${fmtInt(dl)} monthly archive${dl===1?"":"s"} (${esc(plan.to_download[dl-1])} → ${esc(plan.to_download[0])}) could be needed, newest first`:"No downloads needed — the needed months are already in the raw cache";
+      if(dl&&raw)dlTxt+=`; ${raw} more only need indexing`;
+      body=`<div class="callout callout-info mt8"><b>Fetch plan:</b> ${bits.join("; ")}. ${dlTxt}.</div>`;
+    }
+  }else{
+    if(plan.mode==="range"&&!(plan.to_process||[]).length){
+      const extra=plan.cached_matches_in_range!=null?` — ${fmtInt(plan.cached_matches_in_range)} matching game(s) in this window will be analyzed`:"";
+      body=`<div class="callout callout-good mt8"><b>No downloads needed.</b> All ${fmtInt(months)} month(s) in this window are already cached${extra}.</div>`;
+    }else if(plan.full_history){
+      body=`<div class="callout callout-warn mt8"><b>Full history selected — no game limit.</b> ${fmtInt(dl)} of ${fmtInt(total)} monthly archive${total===1?"":"s"} still need downloading${raw?` and ${raw} need indexing`:""}. Set <b>Max recent games</b> (e.g. 50) or a date range to fetch only recent months.</div>`;
+    }else{
+      body=`<div class="callout callout-info mt8"><b>Date range, no game limit:</b> reads all ${fmtInt(months)} month(s) in the window — ${fmtInt(dl)} to download${raw?`, ${raw} from the raw cache`:""}${plan.cached_matches_in_range?`; ${fmtInt(plan.cached_matches_in_range)} matching game(s) already cached`:""}.</div>`;
+    }
+  }
+  const foot=[];
+  if(Number(plan.cached_games_total)>0)foot.push(`Local cache: ${fmtInt(plan.cached_months_total)}/${fmtInt(total)} month(s) · ${fmtInt(plan.cached_games_total)} game(s)`);
+  if(plan.current_month_refresh)foot.push("The current month's archive will be refreshed to pick up new games");
+  return `${head}${rangeLine}${body}${foot.length?`<div class="sp-foot">${foot.join(" · ")}</div>`:""}`;
+}
 function renderLanding(){
   const usersHtml=S.users.length?card(`<div class="eyebrow">Cached players</div><div class="user-quick">${S.users.map(u=>`<button class="user-pill" onclick="openUser('${esc(u.username)}')"><b>${esc(u.username)}</b><span>${u.analyzed||0}/${u.games} analyzed</span></button>`).join("")}</div>`,"mt16"):"";
   $("#view").innerHTML=`
@@ -636,7 +867,7 @@ function renderLanding(){
     <div class="landing-hero">
       <div class="eyebrow">ChessScope · analysis laboratory</div>
       <h1 class="landing-title">Your chess, <em>measured properly.</em></h1>
-      <p class="landing-sub">Every game from your Chess.com history, replayed through a local two-pass Stockfish search. Fifteen skill scores, error motifs, opening leaks, conversion, clock habits — and a training plan built from your own mistakes.</p>
+      <p class="landing-sub">Every game in the scope you choose from your Chess.com history, replayed through a local two-pass Stockfish search. Fifteen skill scores, error motifs, opening leaks, conversion, clock habits — and a training plan built from your own mistakes.</p>
     </div>
     <div class="feature-strip">
       <div class="feature"><div class="fi">${icon("engine")}</div><div class="ft">Two-pass engine</div><div class="fd">Every position evaluated; critical moments re-checked deeper.</div></div>
@@ -661,6 +892,11 @@ function renderLanding(){
     ${usersHtml}
     <div class="mt16 center small muted">No server data yet? <a href="#" onclick="event.preventDefault();enterDemo()">Explore the demo profile</a> — five classic games, fully replayable.</div>
   </div>`;
+  const lr=$("#view .setup-card");
+  if(lr&&!S.demo&&!S.offline){
+    updateSetupAdvancedUi(lr);
+    if(((($("#setupUser",lr)||{}).value)||"").trim())queueSetupPlan(lr);
+  }
 }
 function renderOffline(){
   $("#view").innerHTML=`
@@ -679,36 +915,59 @@ python -m chessprof serve</pre>
     </div>
   </div>`;
 }
-function openAnalysisModal(){
+function openAnalysisModal(opts){
   if(S.offline&&!S.demo){toast("Start the local server first","bad");return;}
-  S.setup.tcs=[];S.setup.color="all";
+  if(opts&&typeof opts==="object"&&("fromFilters" in opts||"maxGames" in opts)){
+    if(opts.fromFilters){
+      const f=S.filters||{};
+      S.setup.period=["30","90","365","custom"].includes(f.period)?f.period:"all";
+      S.setup.since=f.period==="custom"?(f.since||""):"";
+      S.setup.until=f.period==="custom"?(f.until||""):"";
+      S.setup.tcs=[...(f.tcs||[])];
+      S.setup.color=f.color||"all";
+      S.setup.rated=f.ratedOnly!==false;
+      if(S.setup.tcs.length||S.setup.color!=="all"||S.setup.rated===false||S.setup.period!=="all")S.setup.advanced=true;
+    }
+    if(opts.maxGames!=null&&opts.maxGames!==""){S.setup.maxGames=String(opts.maxGames);S.setup.advanced=true;}
+  }
   $("#modalRoot").innerHTML=`<div class="modal" id="analysisModal"><div class="modal-backdrop" onclick="closeModal()"></div>
     <div class="modal-card narrow"><div class="modal-head"><div><div class="modal-title">New analysis</div><div class="modal-sub">Fetch a player's games and run deep Stockfish analysis</div></div><button class="modal-close" onclick="closeModal()" aria-label="Close">✕</button></div>
     <div class="modal-body"><div class="setup-card" style="padding:0">${setupFormHtml()}</div></div></div></div>`;
   document.body.classList.add("modal-open");
   setTimeout(()=>{const i=$("#setupUser");if(i)i.focus();},50);
+  const root=$("#analysisModal .setup-card");
+  if(root){updateSetupAdvancedUi(root);queueSetupPlan(root);}
 }
 function closeModal(){
   if(S.viewer){if(S.viewer.autoTimer)clearInterval(S.viewer.autoTimer);if(S.viewer.timer)clearInterval(S.viewer.timer);}
   S.viewer=null;$("#modalRoot").innerHTML="";document.body.classList.remove("modal-open");
 }
+function applyScopeToFilters(scope){
+  const period=["30","90","365","custom"].includes(S.setup.period)?S.setup.period:"all";
+  S.filters={period,since:period==="custom"?(scope.since||""):"",until:period==="custom"?(scope.until||""):"",
+    tcs:[...(scope.time_classes||[])],color:scope.color||"all",ratedOnly:scope.rated_only!==false};
+  saveFilters();initFilterControls();S.reportKey=null;S.reportMd=null;
+}
 async function startAnalysis(btn){
   if(S.demo||S.offline){toast("Demo mode — start the local server to analyze real games","bad");return;}
   const root=btn.closest(".setup-card")||btn.closest(".modal-card")||document;
-  const username=(($("#setupUser",root)||$("#setupUser")).value||"").trim();
   const errEl=$("#setupError",root)||$("#setupError");
   const fail=m=>{if(errEl){errEl.textContent=m;errEl.classList.remove("hidden");}else toast(m,"bad");};
-  if(!/^[A-Za-z0-9_-]{1,40}$/.test(username))return fail("Enter a valid Chess.com username (letters, numbers, _ or -).");
-  const mg=$("#setupMaxGames",root),maxGames=mg&&mg.value?Number(mg.value):null;
-  const color=($("#setupColor",root)||{}).value||"all";
-  const period=($("#setupPeriod",root)||{}).value||"all";
-  const payload={username,preset:S.setup.preset,time_classes:S.setup.tcs,color,max_games:maxGames,rated_only:!!($("#setupRated",root)||{checked:true}).checked};
-  if(["30","90","365"].includes(period))payload.since=Math.floor(Date.now()/1000-Number(period)*86400);
-  else if(period==="custom"){const s=($("#setupSince",root)||{}).value,u=($("#setupUntil",root)||{}).value;if(s)payload.since=s;if(u)payload.until=u;}
+  if(errEl)errEl.classList.add("hidden");
+  syncSetupState(root);
+  const scope=readSetupScope(root);
+  const bad=validateSetupScope(scope);
+  if(bad)return fail(bad);
+  const payload={username:scope.username,preset:S.setup.preset,time_classes:scope.time_classes,color:scope.color,max_games:scope.max_games,rated_only:scope.rated_only};
+  if(scope.since!=null)payload.since=scope.since;
+  if(scope.until!=null)payload.until=scope.until;
+  if(scope.refresh)payload.refresh=true;
+  const username=scope.username;
   btn.disabled=true;btn.innerHTML=`<span class="spinner"></span> Starting…`;
   try{
     const resp=await api("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
     S.user=username;localStorage.setItem("cs_user",username);
+    applyScopeToFilters(scope);
     S.job=resp.job;S.jobHidden=false;S.profile=null;S.games=null;
     if(S.customJob&&!["running","queued"].includes(S.customJob.status))S.customJob=null;
     S.customJobHidden=false;
@@ -772,10 +1031,11 @@ function renderProgress(){
   const elapsed=(j.status==="running"&&j.started_at)?Math.max(p.elapsed||0,Date.now()/1000-j.started_at):(p.elapsed||0);
   const logs=(j.logs||[]).slice(-40).map(l=>`<div class="log-line ${esc(l.level||"info")}"><span class="lt">${new Date(l.t*1000).toISOString().slice(11,19)}</span>${esc(l.message)}</div>`).join("")||`<div class="log-line"><span class="lt">--:--:--</span>Waiting for job output…</div>`;
   const preset=presetInfo()[j.preset]||{label:j.preset};
+  const subTxt=jobScopeLabel(j)+(fetchSummary(j)?` · ${fetchSummary(j)}`:"");
   $("#view").innerHTML=`
   <div class="progress-card card">
     <div class="eyebrow">${j.status==="failed"?"Analysis stopped":j.status==="cancelled"?"Analysis cancelled":"Deep analysis in progress"}</div>
-    ${sec(`${esc(j.username)} <span class="pill">${esc(preset.label||j.preset)} · d${preset.base_depth||"?"}→d${preset.critical_depth||"?"}</span>`,esc(filterLabelFromServer(j.filters)),`<span class="mono muted small">${esc(j.job_id)}</span>`)}
+    ${sec(`${esc(j.username)} <span class="pill">${esc(preset.label||j.preset)} · d${preset.base_depth||"?"}→d${preset.critical_depth||"?"}</span>`,esc(subTxt),`<span class="mono muted small">${esc(j.job_id)}</span>`)}
     <div class="stepper">${steps.map((st,i)=>`<div class="step ${i===cur?"active":i<cur?"done":""}"><span class="sn">${i<cur?"✓":i+1}</span>${esc(st)}</div>${i<steps.length-1?'<span class="step-line"></span>':""}`).join("")}</div>
     <div class="progress-top"><div class="progress-msg">${esc(j.message||"Working…")}</div><div class="mono" style="font-size:18px;font-weight:750">${pct.toFixed(0)}%</div></div>
     <div class="progress-bar"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
@@ -805,9 +1065,21 @@ async function retryJob(){
   const j=S.job;if(!j)return;
   try{
     const f=j.filters||{};
-    const resp=await api("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:j.username,preset:j.preset,since:f.since,until:f.until,time_classes:f.time_classes,color:f.color,rated_only:f.rated_only,max_games:j.max_games})});
+    const resp=await api("/api/analyze",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:j.username,preset:j.preset,since:f.since,until:f.until,time_classes:f.time_classes,color:f.color,rated_only:f.rated_only,max_games:j.max_games,refresh:!!j.refresh})});
     S.job=resp.job;S.jobHidden=false;render();startJobPolling(resp.job_id);
   }catch(e){toast(e.message,"bad");}
+}
+function fetchSummary(j){
+  const f=j&&j.fetch&&typeof j.fetch==="object"?j.fetch:null;
+  if(!f)return"";
+  const arrLen=v=>Array.isArray(v)?v.length:(Number(v)||0);
+  const examined=arrLen(f.months_examined),downloaded=arrLen(f.months_downloaded);
+  const bits=[];
+  if(f.archives_total!=null)bits.push(`${fmtInt(examined)}/${fmtInt(f.archives_total)} monthly archive${Number(f.archives_total)===1?"":"s"} checked`);
+  if(downloaded)bits.push(`${fmtInt(downloaded)} downloaded`);
+  if(f.stopped_early)bits.push(f.stop_reason==="max_games"?`stopped early once ${fmtInt(f.matched_before_cap)} matching game${Number(f.matched_before_cap)===1?"":"s"} were found`:"stopped early");
+  if(f.history_complete===false)bits.push(`partial history cached (${fmtInt(f.cached_months)}/${fmtInt(f.archives_total)} months)`);
+  return bits.join(" · ");
 }
 
 /* ==========================================================================

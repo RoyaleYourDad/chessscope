@@ -35,6 +35,30 @@ def _md_link(text: str, url: str | None) -> str:
     return f"[{text}]({url})"
 
 
+def _history_sentence(m: dict) -> str:
+    """Truthful description of the local cache when only part of the history was fetched."""
+    hist = m.get("history_meta") or {}
+    total = m["games_total_history"]
+    partial = bool(hist.get("partial"))
+    archives = m.get("archives_total") or hist.get("archives")
+    cached_months = m.get("cached_months") or hist.get("cached_months")
+    if partial:
+        where = "local cache"
+        if cached_months and archives:
+            where = f"local cache ({cached_months} of {archives} monthly archives)"
+        elif archives:
+            where = f"local cache ({archives} monthly archives)"
+        return (
+            f"games come from the public Chess.com API; this profile uses a partial history in the {where}: "
+            f"{total} standard games cached, {m['games_selected']} match the selected filters, "
+            f"{m['games_analyzed']} have cached analysis"
+        )
+    return (
+        f"all games were loaded from the public Chess.com API ({total} standard games in the local history; "
+        f"{m['games_selected']} match the selected filters; {m['games_analyzed']} had cached analysis)."
+    ).rstrip(".")
+
+
 def generate_report(profile: dict) -> str:
     m = profile["meta"]
     o = profile["overview"]
@@ -55,9 +79,14 @@ def generate_report(profile: dict) -> str:
 
     A(f"# ChessScope Deep Profile - {m['username']}")
     A("")
+    history_note = f"history: {m['games_total_history']}"
+    if not m.get("history_complete", True):
+        history_note = f"history: {m['games_total_history']} cached"
+        if m.get("cached_months") and m.get("archives_total"):
+            history_note += f" ({m['cached_months']}/{m['archives_total']} months)"
     A(
         f"**Scope:** {o['filter_label']} &nbsp;|&nbsp; **Games:** {m['games_analyzed']} analyzed of {m['games_selected']} selected "
-        f"(history: {m['games_total_history']}) &nbsp;|&nbsp; **Period:** {m['date_from'] or '-'} to {m['date_to'] or '-'} "
+        f"({history_note}) &nbsp;|&nbsp; **Period:** {m['date_from'] or '-'} to {m['date_to'] or '-'} "
         f"&nbsp;|&nbsp; **User moves analyzed:** {m['user_moves_analyzed']} &nbsp;|&nbsp; **Engine:** {m['engine']} "
         f"(preset {', '.join(m['presets']) or '-'}; base d{', d'.join(map(str, m['base_depths'])) or '-'} -> critical d{', d'.join(map(str, m['critical_depths'])) or '-'}) "
         f"&nbsp;|&nbsp; **Generated:** {_fmt_date(m['generated_at'])}"
@@ -452,7 +481,7 @@ def generate_report(profile: dict) -> str:
     # ---------------- Methodology -------------------------------------------
     A("## 14. Methodology, Data & Limitations")
     A("")
-    A(f"- **Data:** all games were loaded from the public Chess.com API ({m['games_total_history']} standard games in the local history; {m['games_selected']} match the selected filters; {m['games_analyzed']} had cached analysis). Non-standard variants (Chess960, etc.) are excluded.")
+    A(f"- **Data:** {_history_sentence(m)} Non-standard variants (Chess960, etc.) are excluded.")
     A(f"- **Engine:** {m['engine']} runs locally (no games leave the machine). Every position is evaluated in pass 1 (MultiPV 2). Pass 2 automatically re-evaluates suspicious, decisive, sharp or material-conceding positions at a higher depth with 3 lines ({m['deep_positions']} of {m['total_positions']} positions were deep-checked in this sample).")
     A("- **Accuracy:** each move's accuracy is derived from the drop in Stockfish win probability (Lichess-style formula: `103.1668 * exp(-0.04354 * drop) - 3.1669`), with mate scores treated as 100%/0%. ACPL is the average capped centipawn loss.")
     A("- **Labels:** Best/Excellent/Good/Inaccuracy/Mistake/Blunder come from win-probability-drop thresholds (0.8 / 3 / 6 / 12 / 20 points) with Best when the engine's top move was played. Brilliant = sound sacrifice (verified with static exchange evaluation and the engine's principal variation) that is the best move and keeps at least equal chances. Great = unique best move with a large gap to the second-best line in a non-trivial position. Miss = failure to convert a forced mate or a winning position (>=75% to <55% win probability).")

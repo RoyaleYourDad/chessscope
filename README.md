@@ -18,11 +18,22 @@ python -m chessprof serve
 or simply double-click **`run.bat`** on Windows. The app opens at **http://127.0.0.1:8765**.
 
 1. Type a Chess.com username on the start screen.
-2. Choose time controls / colour / max games (optional) and an analysis depth preset.
-3. Click **Analyze my games →**. Progress, ETA and logs are shown live; you can close the tab and come back (the job keeps running on the local server).
+2. Choose time controls / colour / max recent games (pre-filled with **50** — leave empty to analyze all matching games) and an analysis depth preset. Open **Advanced mode** for a date range, time controls, colour, rated-only and a re-analyze option. A live **fetch plan** shows how many monthly archives are already cached, which ones will be downloaded and when the scan will stop.
+3. Click **Analyze games →**. Progress, ETA and logs are shown live; you can close the tab and come back (the job keeps running on the local server).
 4. When it finishes, the full profile opens automatically.
 
 The first analysis downloads Stockfish 19 once into `engine/` (about 80 MB, only if no engine is present). The bundled `engine/` folder in this project already contains it.
+
+### Large accounts: newest-first fetching & Advanced mode
+
+Chess.com publishes one monthly archive at a time. ChessScope walks those archives **newest-first** and downloads only the months needed to satisfy the selection:
+
+- **Last 50 games on a 10,000-game account** downloads just the newest month or two (not the 120+ archive files of full history). The scan stops as soon as enough matching games are found, and the progress header reports how many monthly archives were checked/downloaded.
+- **Scope preview before you run** (`POST /api/fetch/preview`): the start screen and the New analysis modal ask the server what a selection would do — total archives, selected window, months already cached, months to download and whether the scan stops early. Only the player profile and archive listing are requested from Chess.com; no archive is downloaded.
+- **Advanced mode** gives precise control: start/end dates (UTC, inclusive, independently of the preset periods), time controls (bullet/blitz/rapid/daily), colour, rated only, max recent games (or all), and **re-analyze games even if already analyzed**. Starting an analysis also mirrors this scope into the profile filter bar so the profile reflects what you asked to analyze.
+- **Cached months are reused** across selections. Expanding the scope later (e.g. from 50 to 200 games, or a date window) only downloads the additional monthly archives; already-ingested months are merged, not re-downloaded. The current month's archive is refreshed at most every 10 minutes to pick up new games.
+- **Partial history is shown honestly**: the scope header and report state `partial history · N/M months cached` whenever only the archives needed for your selections are local. Nothing pretends the full account history was downloaded. If more matching games are already cached than were analyzed (e.g. the newest month held 11 matching games and you asked for 5), a banner offers **Analyze remaining** — that keeps the same scope and analyzes the cached games without extra downloads.
+- Fetching **full history** (no date range and no game limit) still works archive by archive, newest-first, and resumes where it left off if interrupted.
 
 ### Analyze a single PGN (one-off)
 
@@ -62,7 +73,7 @@ A game is cached per preset signature, so switching presets or re-running is res
 - **Play the clone** – a behavioral replica of the player, not an Elo-limited engine. It samples a move-quality class from their measured per-phase / per-state / per-clock error distribution, replays their actual repertoire (exact position, move-sequence prefix and pawn-structure fallbacks, recency-weighted), applies their measured punish / missed-win / conversion / save gates, biases moves toward their style mix, motif failures and positional tolerances, and simulates their clock from their think-time distribution and flag rate. Every move explains which profile rates produced it; a live fidelity meter and `python scripts/qa_clone.py --user <name>` verify the match numerically.
 - **Full Report** – the complete markdown report rendered in-app, with download.
 
-Global filters (time control, colour, period, rated only) re-scope the whole profile instantly; all comparisons and aggregations are computed from cached analyses on demand.
+Global filters (time control, colour, period, rated only) re-scope the whole profile instantly from cached analyses on demand; they only cover monthly archives that are actually cached (the scope header shows `partial history · N/M months cached` until full history is fetched).
 
 ### Game viewer
 
@@ -83,16 +94,19 @@ All boards (game viewer, puzzles, blunder gallery) use real vector pieces (`web/
 ## CLI
 
 ```powershell
-python -m chessprof analyze <user> --preset deep          # fetch + analyze + build profile & report
+python -m chessprof analyze <user> --preset deep          # fetch in scope + analyze + build profile & report
 python -m chessprof analyze <user> --preset standard --max-games 50 --workers 6
+python -m chessprof analyze <user> --preset quick --since 2026-01-01 --until 2026-03-31 --time-class blitz --color white
+python -m chessprof preview <user> --max-games 50          # show which monthly archives would be needed (downloads none)
 python -m chessprof profile <user> --format md --out reports/me.md
-python -m chessprof fetch <user>                           # only fetch/cache games
+python -m chessprof fetch <user>                           # only fetch/cache games (full history unless limited)
+python -m chessprof fetch <user> --last-days 90 --max-games 100
 python -m chessprof status <user>                          # cached games / analyses / presets
 python -m chessprof doctor                                 # environment and engine check
 python -m chessprof serve --port 8765 --no-open
 ```
 
-`analyze` / `profile` accept filters: `--since YYYY-MM-DD --until YYYY-MM-DD --time-class bullet,rapid --color white|black --rated-only --no-compare`.
+`analyze` accepts selection options `--max-games N --since YYYY-MM-DD --until YYYY-MM-DD --last-days N --time-class bullet,rapid --color white|black --rated-only` plus `--refresh` (re-analyze cached games); `fetch` and `preview` accept the same selection options (without `--refresh`). `profile` accepts the filter options. Without a date range or `--max-games`, `analyze`/`fetch` cover full history; with `--max-games` only the newest monthly archives needed are downloaded.
 
 Outputs are written to `reports/<user>_report.md` and `reports/<user>_profile.json`.
 
@@ -116,7 +130,7 @@ Outputs are written to `reports/<user>_report.md` and `reports/<user>_profile.js
 ```
 chessprof/            Python package
   config.py           paths, presets, engine discovery/download
-  fetch.py            Chess.com archive fetch + game normalization + PGN
+  fetch.py            lazy newest-first Chess.com archive fetch, scope preview, per-month cache + metrics
   custom.py           one-off PGN parsing/validation + ephemeral result storage
   metrics.py          win probability, accuracy, move labels, summaries
   motifs.py           SEE, tactical motif detection, descriptions, PV helpers

@@ -11,6 +11,16 @@ from . import config, fetch, filters, profile as profile_mod, report as report_m
 from .analysis import analysis_dir, load_all_analyses, run_analysis
 
 
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive whole number")
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def _add_filter_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--since", default=None, help="Start date (YYYY-MM-DD, ISO or epoch). Inclusive.")
     p.add_argument("--until", default=None, help="End date (YYYY-MM-DD, ISO or epoch). Inclusive.")
@@ -20,6 +30,12 @@ def _add_filter_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--rated-only", action="store_true")
 
 
+def _add_selection_args(p: argparse.ArgumentParser) -> None:
+    _add_filter_args(p)
+    p.add_argument("--max-games", type=_positive_int, default=None,
+                   help="Only the most recent N games matching the filters (fetches only the monthly archives needed)")
+
+
 def _flt_from_args(args) -> dict:
     since = args.since
     if getattr(args, "last_days", None):
@@ -27,6 +43,8 @@ def _flt_from_args(args) -> dict:
     tcs: list[str] = []
     for tc in (args.time_class or []):
         tcs.extend(x.strip() for x in str(tc).split(",") if x.strip())
+    if getattr(args, "last_days", None) and args.last_days < 1:
+        raise SystemExit("--last-days must be at least 1")
     return filters.normalize_filters(since=since, until=args.until, time_classes=tcs, color=args.color, rated_only=args.rated_only)
 
 
@@ -53,28 +71,80 @@ def _print_profile_summary(prof: dict) -> None:
 
 
 def cmd_fetch(args) -> int:
-    def prog(stage, msg, **kw):
-        if stage != "fetching" or "Archive" not in msg:
-            print(f"[fetch] {msg}")
+    flt = _flt_from_args(args)
 
-    res = fetch.fetch_user_games(args.user, progress=prog)
-    idx = res["index"]
-    print(f"Cached {len(idx['games'])} games for {args.user}.")
+    def prog(stage, msg, **kw):
+        print(f"[fetch] {msg}", flush=True)
+
+    res = fetch.fetch_user_games(
+        args.user, progress=prog, since=flt.get("since"), until=flt.get("until"),
+        time_classes=flt.get("time_classes"), color=flt.get("color"), rated_only=bool(flt.get("rated_only")),
+        max_games=args.max_games,
+    )
+    info = res["fetch"]
+    print(f"Cached {len(res['index']['games'])} games locally ({info['cached_months']}/{info['archives_total']} monthly archives); "
+          f"selected {len(res['records'])} matching game(s), {len(info['months_downloaded'])} archive(s) downloaded.")
+    return 0
+
+
+def cmd_preview(args) -> int:
+    flt = _flt_from_args(args)
+    try:
+        plan = fetch.preview_fetch(
+            args.user, since=flt.get("since"), until=flt.get("until"), time_classes=flt.get("time_classes"),
+            color=flt.get("color"), rated_only=bool(flt.get("rated_only")), max_games=args.max_games,
+        )
+    except (RuntimeError, ValueError) as e:
+        print(f"Error: {e}")
+        return 1
+    rng = plan["range"]
+    print(f"{plan['display_name']} ({plan['username']}): {plan['archives_total']} monthly archives, "
+          f"{plan['archives_earliest'] or '?'} -> {plan['archives_latest'] or '?'}")
+    print("Scope: " + filters.filter_label(flt) + (f", last {plan['cap']} matching" if plan.get("cap") else ""))
+    print(f"Range: {rng['months']} monthly archive(s), {rng['from'] or '-'} -> {rng['to'] or '-'}")
+    print(f"Local cache: {plan['cached_months_total']} month(s), {plan['cached_games_total']} game(s); "
+          f"{plan['cached_matches_in_range']} matching game(s) cached in range")
+    if plan["no_archives_in_range"]:
+        print("Nothing to fetch: no archives fall in this range.")
+        return 0
+    if plan["sufficient_from_cache"]:
+        print(f"No download needed: {len(plan['prefix'])} cached month(s) already provide {plan['prefix_matching']} matching game(s).")
+        return 0
+    if plan["mode"] == "range" and not plan["to_process"]:
+        print(f"No download needed: all {rng['months']} month(s) in range are already cached ({plan['cached_matches_in_range']} matching game(s)).")
+        return 0
+    if plan["to_process"]:
+        extra = ""
+        if plan["to_download"]:
+            extra += f"; {len(plan['to_download'])} need downloading"
+        if plan["to_process_from_raw_cache"]:
+            extra += f"; {len(plan['to_process_from_raw_cache'])} available in the raw cache"
+        if plan["mode"] == "cap":
+            stop = f"stopping once {plan['cap']} matching games are found"
+        else:
+            stop = "all months in the selected range"
+        print(f"Will scan newest-first from {plan['next_month']}: {len(plan['to_process'])} month(s) to process ({stop}{extra}).")
+    else:
+        print(f"Only {plan['cached_matches_in_range']} matching game(s) are available in this range (fewer than requested {plan['cap']}).")
+    if plan["full_history"] and plan["to_download"]:
+        print("This is the full history: every uncached monthly archive will be downloaded.")
     return 0
 
 
 def cmd_analyze(args) -> int:
     config.ensure_dirs()
     flt = _flt_from_args(args)
-    print(f"Fetching games for {args.user} from Chess.com...")
-    data = fetch.fetch_user_games(args.user, progress=lambda stage, msg, **kw: print(f"[fetch] {msg}") if ("Archive" not in msg or msg.endswith(")") and msg.split("(")[-1].startswith("1/")) else None)
-    idx = data["index"]
-    selected = filters.filter_games(idx["games"], flt)
-    ids = {g["id"] for g in selected}
-    records = [r for r in data["records"] if r["id"] in ids]
-    records.sort(key=lambda r: r.get("end_time") or 0)
-    if args.max_games:
-        records = records[-args.max_games:]
+    print(f"Loading games for {args.user} from Chess.com...")
+
+    def fetch_prog(stage, msg, **kw):
+        print(f"[fetch] {msg}", flush=True)
+
+    data = fetch.fetch_user_games(
+        args.user, progress=fetch_prog, since=flt.get("since"), until=flt.get("until"),
+        time_classes=flt.get("time_classes"), color=flt.get("color"), rated_only=bool(flt.get("rated_only")),
+        max_games=args.max_games,
+    )
+    records = data["records"]
     if not records:
         print("No games matched the filters.")
         return 1
@@ -170,13 +240,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="chessprof", description="ChessScope - deep Chess.com game analysis & skill profiling.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("analyze", help="Fetch all games from Chess.com, run deep Stockfish analysis, build profile & report")
+    p = sub.add_parser("analyze", help="Fetch the games in scope from Chess.com (lazily), run deep Stockfish analysis, build profile & report")
     p.add_argument("user")
     p.add_argument("--preset", choices=list(config.PRESETS.keys()), default="deep")
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--refresh", action="store_true", help="Re-analyze games even if cached")
-    p.add_argument("--max-games", type=int, default=None, help="Only analyze the most recent N games matching filters")
-    _add_filter_args(p)
+    _add_selection_args(p)
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser("profile", help="Build a profile/report from cached analyses (with optional period filters)")
@@ -193,9 +262,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-open", action="store_true")
     p.set_defaults(func=cmd_serve)
 
-    p = sub.add_parser("fetch", help="Only fetch/cache games from Chess.com")
+    p = sub.add_parser("fetch", help="Fetch/cache games from Chess.com (all history by default; combine with filters / --max-games for a partial fetch)")
     p.add_argument("user")
+    _add_selection_args(p)
     p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("preview", help="Show what an analysis would fetch from Chess.com (no archives downloaded)")
+    p.add_argument("user")
+    _add_selection_args(p)
+    p.set_defaults(func=cmd_preview)
 
     p = sub.add_parser("status", help="Show cached games/analyses status")
     p.add_argument("user")

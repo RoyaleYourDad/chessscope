@@ -1405,6 +1405,7 @@ def _aggregate_all(selected_games: list[dict], analyses: dict[str, dict]) -> dic
 
 def _meta_block(username: str, idx: dict, flt: dict, selected: list[dict], analyses: dict[str, dict], ctx: dict) -> dict:
     analyzed = [r for r in ctx["rows"] if r.get("analyzed")]
+    cov = fetch.archive_coverage(idx)
     presets = sorted({analyses[r["id"]].get("preset") for r in analyzed if analyses.get(r["id"], {}).get("preset")})
     base_depths = sorted({analyses[r["id"]].get("base_depth") for r in analyzed if analyses.get(r["id"], {}).get("base_depth")})
     crit_depths = sorted({analyses[r["id"]].get("critical_depth") for r in analyzed if analyses.get(r["id"], {}).get("critical_depth")})
@@ -1416,6 +1417,8 @@ def _meta_block(username: str, idx: dict, flt: dict, selected: list[dict], analy
         "username": username, "generated_at": int(time.time()), "version": config.VERSION,
         "filters": flt, "filter_label": filters.filter_label(flt),
         "games_selected": len(selected), "games_total_history": len(idx.get("games", [])),
+        "history_complete": not bool(cov.get("partial")),
+        "cached_months": cov.get("cached_months"), "archives_total": cov.get("archives"),
         "games_analyzed": len(analyzed),
         "analysis_coverage": round(len(analyzed) / max(1, len(selected)), 3),
         "user_moves_analyzed": ctx["quality"]["moves"],

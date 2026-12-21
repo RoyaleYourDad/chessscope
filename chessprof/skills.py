@@ -17,6 +17,11 @@ from .profile import (
 # ----------------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------------
+def _n(x, default: float = 0.0) -> float:
+    """Coalesce None to a number for display formatting (tiny/degenerate samples)."""
+    return default if x is None else x
+
+
 def grade_for(score: float) -> tuple[str, str]:
     if score >= 85:
         return "S", "Elite"
@@ -298,7 +303,7 @@ def _build_skills(core: dict) -> list[dict]:
     conf = clamp(0.35 + 0.65 * min(1.0, n / 250.0), 0.2, 1.0)
     summary = (
         f"{bl:.1f} blunders, {mk:.1f} mistakes/misses and {inacc:.1f} inaccuracies per 100 moves "
-        f"({w:.1f} weighted errors per 100; {q['acpl']:.0f} centipawns lost per move). "
+        f"({w:.1f} weighted errors per 100; {_n(q['acpl']):.0f} centipawns lost per move). "
         + ("This is your clearest leak: games are decided by avoidable one-move errors." if score < 45 else
            "Your error rate is the foundation the other skills can build on." if score >= 65 else
            "You avoid many errors, but a few blunders per 100 moves still decide games.")
@@ -359,8 +364,8 @@ def _build_skills(core: dict) -> list[dict]:
         4.0, 99.0)
     conf = clamp(0.3 + 0.7 * min(1.0, (n + len(sharp) * 2) / 280.0), 0.2, 1.0)
     summary = (
-        f"In balanced, sharp positions you average {sharp_acc:.1f}% accuracy ({sharp_w:.1f} weighted errors per 100 moves) "
-        f"across {sg['moves']} moves. Your middlegame accuracy is {mid['accuracy']:.1f}% "
+        f"In balanced, sharp positions you average {_n(sharp_acc):.1f}% accuracy ({sharp_w:.1f} weighted errors per 100 moves) "
+        f"across {sg['moves']} moves. Your middlegame accuracy is {_n(mid['accuracy']):.1f}% "
         f"and you produced {t['brilliant_count'] + t['great_count']} brilliant/great finds."
     )
     ev = _examples(ups, lambda u: u["label"] in ("great", "brilliant"), lambda u: f"{u['san']} - {', '.join(u['tags']) or 'strong find'}", limit=3)
@@ -510,7 +515,7 @@ def _build_skills(core: dict) -> list[dict]:
     summary = (
         f"Your pawn structure index is {ri:.0f}/100 (avg doubled {ft.get('avg_doubled', 0):.2f}, isolated {ft.get('avg_isolated', 0):.2f}, "
         f"passed {ft.get('avg_passed', 0):.2f}). Average piece mobility is {avg_mob:.1f} with {avg_center:.1f} centre/expanded-centre squares controlled. "
-        f"Quiet moves average {quiet['accuracy']:.1f}% accuracy ({quiet_w:.1f} weighted errors per 100)." if ft else "Not enough positional features were available."
+        f"Quiet moves average {_n(quiet['accuracy']):.1f}% accuracy ({quiet_w:.1f} weighted errors per 100)." if ft else "Not enough positional features were available."
     )
     ev = _examples(ups, lambda u: u["label"] in ("blunder", "mistake", "miss") and not any("Allowed" in th or "Missed" in th for th in u["themes"]),
                    lambda u: f"Quiet slip: {u['san']} - best {u['best_san']} ({u['label']})", limit=3, sort_key=lambda u: -u["delta_win"])
@@ -568,7 +573,7 @@ def _build_skills(core: dict) -> list[dict]:
     conf = clamp(0.2 + 0.8 * min(1.0, (open_moves + games_an * 2) / 120.0), 0.2, 1.0)
     leak_names = ", ".join(f"{x['family']} ({x['color']}, {x['games']}g)" for x in o["leaks"][:3])
     summary = (
-        f"Opening accuracy is {open_acc:.1f}% over {open_moves} moves ({open_w:.1f} weighted errors per 100). "
+        f"Opening accuracy is {_n(open_acc):.1f}% over {open_moves} moves ({open_w:.1f} weighted errors per 100). "
         f"Average evaluation after the opening is {open_eval:+.2f} pawns from your side. "
         f"You use {U} different opening families across {games_an} analyzed games"
         + (f"; flagged leaks: {leak_names}." if leaks else "; no opening family meets the leak threshold yet.")
@@ -605,7 +610,7 @@ def _build_skills(core: dict) -> list[dict]:
         if tp.get("accuracy_delta") is not None:
             delta_txt = f" In time trouble accuracy is {acc_t:.1f}% vs {acc_n:.1f}% normally ({tp['accuracy_delta']:+.1f})."
         summary = (
-            f"You average {tm['think']['avg_spent']:.1f}s per move ({tm['instant_share']:.0f}% of moves in under 0.5s)."
+            f"You average {_n(tm['think']['avg_spent']):.1f}s per move ({tm['instant_share']:.0f}% of moves in under 0.5s)."
             + delta_txt
             + f" You lost {tm['timeout']['losses_on_time']} games on time ({tm['timeout']['loss_share']:.0f}% of losses, "
               f"{tt_per100:.1f} per 100 games) and won {tm['timeout']['wins_on_time']} on time. "
@@ -667,12 +672,12 @@ def _build_skills(core: dict) -> list[dict]:
     if al_games >= 1 and aw["games"] >= 1:
         gap_txt = f" ({gap:+.1f} accuracy points vs after wins)" if gap is not None else ""
         summary = (
-            f"After a loss you score {al['score_pct']:.0f}% with {al['accuracy']:.1f}% accuracy{gap_txt}, compared with "
-            f"{aw['score_pct']:.0f}% and {aw['accuracy']:.1f}% after a win. In tense, balanced positions (35-65% win chance) "
-            f"your accuracy is {pressure_acc:.1f}% over {ps['risk']['pressure_moves']} moves."
+            f"After a loss you score {_n(al['score_pct']):.0f}% with {_n(al['accuracy']):.1f}% accuracy{gap_txt}, compared with "
+            f"{_n(aw['score_pct']):.0f}% and {_n(aw['accuracy']):.1f}% after a win. In tense, balanced positions (35-65% win chance) "
+            f"your accuracy is {_n(pressure_acc):.1f}% over {ps['risk']['pressure_moves']} moves."
         )
     else:
-        summary = f"Not enough consecutive games after wins and losses to measure tilt; accuracy in tense positions is {pressure_acc:.1f}%."
+        summary = f"Not enough consecutive games after wins and losses to measure tilt; accuracy in tense positions is {_n(pressure_acc):.1f}%."
     ev = _examples(ups, lambda u: u["label"] in ("blunder", "mistake", "miss") and 35 <= u["win_before"] <= 65,
                    lambda u: f"Tense moment: {u['san']} at {u['win_before']:.0f}% win chance - best {u['best_san']}", limit=3, sort_key=lambda u: -u["delta_win"])
     skills.append(add("mental", "Tilt Resistance", "Mindset", 0.7, score, conf, summary, {
@@ -734,9 +739,9 @@ def _build_skills(core: dict) -> list[dict]:
     conf = clamp(0.2 + 0.6 * (mean(conf_parts) or 0.3), 0.2, 1.0)
     fmt_txt = []
     if higher_opp["games"]:
-        fmt_txt.append(f"against higher-rated opponents you score {higher_opp['score_pct']:.0f}% at {higher_opp['accuracy']:.1f}% accuracy ({higher_opp['games']} games)")
+        fmt_txt.append(f"against higher-rated opponents you score {_n(higher_opp['score_pct']):.0f}% at {_n(higher_opp['accuracy']):.1f}% accuracy ({higher_opp['games']} games)")
     if lower_opp["games"]:
-        fmt_txt.append(f"against lower-rated opponents you score {lower_opp['score_pct']:.0f}% ({lower_opp['games']} games)")
+        fmt_txt.append(f"against lower-rated opponents you score {_n(lower_opp['score_pct']):.0f}% ({lower_opp['games']} games)")
     if acc_range is not None:
         fmt_txt.append(f"accuracy varies by {acc_range:.1f} points across time formats")
     summary = "Adaptability: " + ("; ".join(fmt_txt) if fmt_txt else "not enough games across rating groups to compare") + "."
@@ -1133,8 +1138,8 @@ def build_skill_model(username: str, core: dict, meta: dict) -> dict:
         f"{username} played {summ['games']} rated-standard games {date_txt}: {summ['wins']}W / {summ['draws']}D / {summ['losses']}L "
         f"({summ['score_pct']:.0f}% score). Against an average opponent rating of {perf.get('avg_opp_rating') or 0:.0f}, "
         f"that is a performance of about {perf.get('performance_rating') or 0:.0f} and {'+' if (perf.get('luck_delta') or 0) >= 0 else ''}{perf.get('luck_delta') or 0:.0f} points "
-        f"relative to rating expectation. Move accuracy is {q['accuracy']:.1f}% (opponents {q['opp_accuracy'] or 0:.1f}%) with an average loss of "
-        f"{q['acpl']:.0f} centipawns per move. The overall ChessScope Index is {index:.0f}/100 ({g} - {gl}), and the playstyle archetype is '{archetype}'."
+        f"relative to rating expectation. Move accuracy is {_n(q['accuracy']):.1f}% (opponents {_n(q['opp_accuracy']):.1f}%) with an average loss of "
+        f"{_n(q['acpl']):.0f} centipawns per move. The overall ChessScope Index is {index:.0f}/100 ({g} - {gl}), and the playstyle archetype is '{archetype}'."
     )
     leak_skill = weaknesses[0]
     p2 = (
@@ -1153,8 +1158,8 @@ def build_skill_model(username: str, core: dict, meta: dict) -> dict:
     egp = q["by_phase"]["endgame"]
     open_eval = sk_by_id["opening"]["stats"].get("avg_eval_after_opening", 0.0)
     p3 = (
-        f"Phase profile: opening {op['accuracy']:.1f}% accuracy over {op['moves']} moves with an average evaluation of {open_eval:+.2f} pawns after the opening, "
-        f"middlegame {mid['accuracy']:.1f}% over {mid['moves']} moves, endgame {egp['accuracy']:.1f}% over {egp['moves']} moves. "
+        f"Phase profile: opening {_n(op['accuracy']):.1f}% accuracy over {op['moves']} moves with an average evaluation of {open_eval:+.2f} pawns after the opening, "
+        f"middlegame {_n(mid['accuracy']):.1f}% over {mid['moves']} moves, endgame {_n(egp['accuracy']):.1f}% over {egp['moves']} moves. "
         f"You faced {o['breadth']['unique_families']} different opening families"
     )
     if o["leaks"]:
@@ -1164,7 +1169,7 @@ def build_skill_model(username: str, core: dict, meta: dict) -> dict:
         tp = tm["time_pressure"]
         delta = tp.get("accuracy_delta")
         p3 += (
-            f" On the clock you average {tm['think']['avg_spent']:.1f}s per move; accuracy in time trouble is {tp['trouble']['accuracy'] if tp['trouble']['accuracy'] is not None else 0:.1f}%"
+            f" On the clock you average {_n(tm['think']['avg_spent']):.1f}s per move; accuracy in time trouble is {_n(tp['trouble']['accuracy']):.1f}%"
             + (f" ({delta:+.1f} vs normal)" if delta is not None else "")
             + f", and {tm['timeout']['losses_on_time']} of your {summ['losses']} losses came on time."
         )
@@ -1181,7 +1186,7 @@ def build_skill_model(username: str, core: dict, meta: dict) -> dict:
     headline_bits = [
         f"{archetype}", f"Index {index:.0f}/100 ({g})",
         f"{summ['score_pct']:.0f}% score in {summ['games']} games",
-        f"{q['accuracy']:.1f}% accuracy",
+        f"{_n(q['accuracy']):.1f}% accuracy",
     ]
     if primary:
         headline_bits.append(f"{primary}: {pt.get('start')} -> {pt.get('end')} (peak {pt.get('peak')})")
