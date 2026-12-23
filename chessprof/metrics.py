@@ -1,86 +1,119 @@
 """Evaluation math, move classification, accuracy and label bookkeeping.
 
-Conventions
------------
-* Position evals (`cp`, `mate`) are always from White's point of view.
-  - `cp` is centipawns, clamped to +/-12000 for display/stat purposes.
-  - `mate` is None, or a signed mate distance: >0 White delivers mate in N,
-    <0 Black delivers mate in N. A checkmate that is already on the board is
-    encoded as cp=+/-12000 with mate=0 (mated side to move loses).
-* Move evaluations (`win_before`, `win_after`, `cp_loss`, `delta_win`) are from
-  the mover's point of view.
+Chess.com-style Classification V2 (Expected Points model):
+* Expected Points (EP) = winning chances from the engine eval AND the
+  player's rating. 1.0 = certain win, 0.0 = certain loss, 0.5 = even.
+  Lower-rated players convert advantages less reliably, so their EP curve
+  is flatter (a +3 lead is not "won" at 500 Elo the way it is at 2400).
+* Quality = EP lost by the move (mover POV, x100):
+    Best ~0 | Excellent <2 | Good <5 | Inaccuracy <10 | Mistake <20 | Blunder >=20
+* Brilliant = best/nearly-best move that is a good PIECE sacrifice,
+  not already completely winning, and not bad afterwards.
+* Great = a move critical to the outcome: the only good move (large EP
+  gap to the second-best line) in a non-trivial position.
+* Tricky = a Good/Inaccuracy move creating a sacrifice or tactical threat
+  that the best move does NOT create (no retreats, no simple recaptures).
+* Miss = failing to capitalize on the opponent's mistake / missing a mate.
+Brilliant/Great/Tricky thresholds are more generous for lower ratings.
 """
 from __future__ import annotations
 
 import math
-from typing import Any
 
 CP_CAP = 10000
 MATE_CP = 12000
 ACC_A = 103.1668
 ACC_B = 0.04354
 ACC_C = 3.1669
+DEFAULT_RATING = 1500
 
 SEVERITY_ORDER = ["best", "excellent", "good", "inaccuracy", "mistake", "blunder"]
-LABEL_ORDER = ["brilliant", "great", "best", "excellent", "good", "inaccuracy", "mistake", "miss", "blunder"]
+LABEL_ORDER = ["brilliant", "great", "best", "excellent", "good", "tricky",
+               "inaccuracy", "mistake", "miss", "blunder"]
 LABEL_NAMES = {
     "brilliant": "Brilliant", "great": "Great", "best": "Best", "excellent": "Excellent",
-    "good": "Good", "inaccuracy": "Inaccuracy", "mistake": "Mistake", "miss": "Miss",
-    "blunder": "Blunder", "forced": "Forced",
+    "good": "Good", "tricky": "Tricky", "inaccuracy": "Inaccuracy", "mistake": "Mistake",
+    "miss": "Miss", "blunder": "Blunder", "forced": "Forced",
 }
-# Win% drop thresholds (mover perspective).
+
+# Expected-points-loss cutoffs (EP points on a 0..100 scale).
+TH_BEST = 0.05
+TH_EXCELLENT = 2.0
+TH_GOOD = 5.0
+TH_INACCURACY = 10.0
+TH_MISTAKE = 20.0
 TH_BLUNDER = 20.0
-TH_MISTAKE = 12.0
-TH_INACCURACY = 6.0
-TH_GOOD = 3.0
-TH_EXCELLENT = 0.8
+
+TACTICAL_THREATS = {
+    "Fork", "Pin", "Skewer", "Discovered attack", "Discovered check",
+    "Double check", "Sacrifice", "Removing the defender",
+    "Back-rank mate", "Smothered mate",
+}
+STRONG_THREATS = {
+    "Fork", "Discovered check", "Double check", "Sacrifice",
+    "Back-rank mate", "Smothered mate",
+}
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else hi if v > hi else v
 
 
-def winprob_white(pos: dict) -> float:
-    """Win probability for White (0..100) from a position evaluation dict."""
+def ep_scale(rating=None) -> float:
+    """Logistic steepness: stronger players convert eval into results more reliably."""
+    r = clamp(float(rating) if rating else DEFAULT_RATING, 200.0, 3000.0)
+    t = clamp((r - 400.0) / 2000.0, 0.0, 1.0)
+    return 0.0018 + 0.0047 * t
+
+
+def ep_from_cp(cp, mate=None, rating=None) -> float:
+    """Expected points for WHITE (0..1) from a White-POV eval."""
+    if mate is not None:
+        if mate == 0:
+            return 1.0 if (cp or 0) > 0 else 0.0
+        return 1.0 if mate > 0 else 0.0
+    cp = clamp(float(cp or 0), -CP_CAP, CP_CAP)
+    return 1.0 / (1.0 + math.exp(-ep_scale(rating) * cp))
+
+
+def winprob_from_cp(cp: float, rating=None) -> float:
+    if rating is None:
+        cp = clamp(cp, -CP_CAP, CP_CAP)
+        return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
+    return 100.0 * ep_from_cp(cp, None, rating)
+
+
+def winprob_white(pos: dict, rating=None) -> float:
     mate = pos.get("mate")
     if mate is not None:
-        # Already-mated boards use mate == 0 with the sign carried by cp.
         if mate == 0:
             return 100.0 if pos.get("cp", 0) > 0 else 0.0
         return 100.0 if mate > 0 else 0.0
-    cp = clamp(float(pos.get("cp") or 0), -CP_CAP, CP_CAP)
-    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
+    return winprob_from_cp(float(pos.get("cp") or 0), rating)
 
 
-def winprob_from_cp(cp: float) -> float:
-    cp = clamp(cp, -CP_CAP, CP_CAP)
-    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * cp)) - 1.0)
-
-
-def winprob_mover(pos: dict, mover_color: str) -> float:
-    wp = winprob_white(pos)
+def winprob_mover(pos: dict, mover_color: str, rating=None) -> float:
+    wp = winprob_white(pos, rating)
     return wp if mover_color == "white" else 100.0 - wp
 
 
 def effective_cp_mover(pos: dict, mover_color: str) -> float:
-    """Mover-POV effective centipawns (mate-aware, bounded)."""
     cp = float(pos.get("cp") or 0)
     if mover_color == "black":
         cp = -cp
     return clamp(cp, -MATE_CP, MATE_CP)
 
 
-def mate_mover(pos: dict, mover_color: str) -> int | None:
-    """Signed mate distance from mover POV (positive = mover delivers mate)."""
+def mate_mover(pos: dict, mover_color: str):
     m = pos.get("mate")
     if m is None:
         return None
     if m == 0:
-        return 0 if (pos.get("cp", 0) > 0) == (mover_color == "white") else -0
+        return 0 if (pos.get("cp", 0) > 0) == (mover_color == "white") else 0
     return m if mover_color == "white" else -m
 
 
-def format_eval(cp: int | None, mate: int | None) -> str:
+def format_eval(cp, mate) -> str:
     if mate is not None:
         if mate == 0:
             return "#" if (cp or 0) > 0 else "-#"
@@ -97,8 +130,6 @@ def format_eval_mover(pos: dict, mover_color: str) -> str:
     if mover_color == "black":
         cp = -cp if cp is not None else None
         m = -m if m is not None else None
-        if m == 0:
-            m = 0
     return format_eval(cp, m)
 
 
@@ -107,15 +138,13 @@ def other_color(color: str) -> str:
 
 
 def accuracy_from_drop(drop: float) -> float:
-    """Lichess-style move accuracy (0..100) from win-percentage drop."""
     drop = max(0.0, drop)
     return clamp(ACC_A * math.exp(-ACC_B * drop) - ACC_C, 0.0, 100.0)
 
 
-def move_eval(pos_before: dict, pos_after: dict, mover_color: str, played_uci: str) -> dict:
-    """Compute all evaluation-derived numbers for one played move."""
-    wb = winprob_mover(pos_before, mover_color)
-    wa = winprob_mover(pos_after, mover_color)
+def move_eval(pos_before: dict, pos_after: dict, mover_color: str, played_uci: str, rating=None) -> dict:
+    wb = winprob_mover(pos_before, mover_color, rating)
+    wa = winprob_mover(pos_after, mover_color, rating)
     drop = max(0.0, wb - wa)
     cp_b = effective_cp_mover(pos_before, mover_color)
     cp_a = effective_cp_mover(pos_after, mover_color)
@@ -125,7 +154,6 @@ def move_eval(pos_before: dict, pos_after: dict, mover_color: str, played_uci: s
     mb = mate_mover(pos_before, mover_color)
     ma = mate_mover(pos_after, mover_color)
     n_legal = pos_before.get("n_legal")
-    only_move = (n_legal == 1) or (played_uci == best_uci and pos_before.get("second_gap_cp") is None and n_legal == 1)
     return {
         "win_before": round(wb, 3),
         "win_after": round(wa, 3),
@@ -142,52 +170,72 @@ def move_eval(pos_before: dict, pos_after: dict, mover_color: str, played_uci: s
     }
 
 
-def classify(ev: dict, pos_before: dict, *, sacrifice: bool = False) -> dict:
-    """Classify a move: severity (quality), display label and special flags."""
+def classify(ev: dict, pos_before: dict, *, sacrifice: bool = False, rating=None,
+             prev_opp_error: bool = False, played_tags=None, best_tags=None,
+             piece_sacrifice: bool = False, is_retreat: bool = False,
+             is_recapture: bool = False) -> dict:
+    """Chess.com-style classification on the Expected Points model."""
+    played_tags = played_tags or []
+    best_tags = best_tags or []
     played_is_best = ev["played_is_best"]
     drop = ev["delta_win"]
-    best_line = pos_before["lines"][0] if pos_before.get("lines") else None
-    second_gap = pos_before.get("second_gap_cp")  # cp gap between 1st and 2nd line, mover POV
+    wb, wa = ev["win_before"], ev["win_after"]
     n_legal = pos_before.get("n_legal") or 0
-    only_move = n_legal == 1
+    r = float(rating) if rating else DEFAULT_RATING
+    g = clamp((1800.0 - r) / 1400.0, 0.0, 1.0)  # generosity: 1 at <=400, 0 at >=1800
 
-    if played_is_best:
+    if played_is_best or drop < TH_BEST:
         severity = "best"
-    elif drop >= TH_BLUNDER:
-        severity = "blunder"
-    elif drop >= TH_MISTAKE:
-        severity = "mistake"
-    elif drop >= TH_INACCURACY:
-        severity = "inaccuracy"
-    elif drop >= TH_GOOD:
+    elif drop < TH_EXCELLENT:
+        severity = "excellent"
+    elif drop < TH_GOOD:
         severity = "good"
-    elif drop >= TH_EXCELLENT:
-        severity = "excellent"
+    elif drop < TH_INACCURACY:
+        severity = "inaccuracy"
+    elif drop < TH_MISTAKE:
+        severity = "mistake"
     else:
-        severity = "excellent"
+        severity = "blunder"
 
-    # --- Missed forced mate / missed clear win ------------------------------
+    mover = "white" if pos_before.get("turn") == "w" else "black"
+    lines = pos_before.get("lines") or []
+    second_ep = None
+    if len(lines) >= 2:
+        ln = lines[1]
+        e = ep_from_cp(ln.get("cp"), ln.get("mate"), r) * 100.0
+        second_ep = e if mover == "white" else 100.0 - e
+
     mb, ma = ev["mate_before"], ev["mate_after"]
     missed_mate = bool(
-        not played_is_best and mb is not None and mb > 0 and mb <= 8
-        and (ma is None or ma <= 0)
-        and drop >= 3.0
+        not played_is_best and mb is not None and 0 < mb <= 8
+        and (ma is None or ma <= 0) and drop >= 2.0
     )
-    wb, wa = ev["win_before"], ev["win_after"]
     missed_win = bool(
-        not missed_mate and not played_is_best
-        and wb >= 75.0 and wa < 55.0 and drop >= 12.0
+        not missed_mate and not played_is_best and prev_opp_error
+        and wb >= 65.0 and wa < 52.0 and drop >= (10.0 - 4.0 * g)
     )
 
-    # --- Brilliant: sound sacrifice that is the best move -------------------
+    near_best = played_is_best or drop <= (0.8 + 1.2 * g)
     brilliant = bool(
-        played_is_best and sacrifice and wa >= 50.0 and wb <= 96.5
-        and severity == "best" and ev.get("has_pv", True)
+        near_best and piece_sacrifice and severity in ("best", "excellent")
+        and not is_recapture
+        and wa >= (50.0 - 2.0 * g) and wb <= (85.0 + 5.0 * g)
     )
-    # --- Great: unique / only-move resource in a non-trivial position ------
+
+    gap_thr = 12.0 - 6.0 * g
     great = bool(
-        not brilliant and played_is_best and 10.0 <= wb <= 92.0
-        and second_gap is not None and second_gap >= 150.0
+        not brilliant and played_is_best and n_legal >= 2
+        and second_ep is not None and (wb - second_ep) >= gap_thr
+        and 8.0 <= wb <= 92.0 and not is_recapture
+    )
+
+    pt = set(played_tags) & TACTICAL_THREATS
+    bt = set(best_tags) & TACTICAL_THREATS
+    need = STRONG_THREATS if g < 0.35 else TACTICAL_THREATS
+    tricky = bool(
+        severity in ("good", "inaccuracy") and not played_is_best
+        and pt and not (pt & bt) and (pt & need)
+        and not is_retreat and not is_recapture
     )
 
     if brilliant:
@@ -196,6 +244,8 @@ def classify(ev: dict, pos_before: dict, *, sacrifice: bool = False) -> dict:
         label = "great"
     elif missed_mate or missed_win:
         label = "miss"
+    elif tricky:
+        label = "tricky"
     else:
         label = severity
 
@@ -206,8 +256,9 @@ def classify(ev: dict, pos_before: dict, *, sacrifice: bool = False) -> dict:
         "missed_win": missed_win,
         "brilliant": brilliant,
         "great": great,
+        "tricky": tricky,
         "sacrifice": bool(sacrifice),
-        "only_move": only_move,
+        "only_move": n_legal == 1,
     }
 
 
@@ -220,7 +271,6 @@ def is_error(sev_or_label: str) -> bool:
 
 
 def error_weight(label: str) -> float:
-    """Weight for error-rate metrics."""
     return {"inaccuracy": 1.0, "mistake": 2.0, "blunder": 3.5, "miss": 3.0}.get(label, 0.0)
 
 
@@ -231,7 +281,7 @@ _EST_ACC_ANCHORS = [
 ]
 
 
-def _interp_anchors(x: float, anchors: list[tuple[float, float]]) -> float:
+def _interp_anchors(x: float, anchors) -> float:
     if x <= anchors[0][0]:
         return anchors[0][1]
     for (x0, y0), (x1, y1) in zip(anchors, anchors[1:]):
@@ -241,15 +291,9 @@ def _interp_anchors(x: float, anchors: list[tuple[float, float]]) -> float:
     return anchors[-1][1]
 
 
-def estimated_rating(accuracy, acpl) -> int | None:
-    """Engine estimate of playing strength (Elo-like) from move quality.
-
-    Uses mean move accuracy (%) and average centipawn loss (ACPL) of one
-    player's moves. Calculated from Stockfish analysis only, not the
-    player's Chess.com rating.
-    """
-    parts: list[float] = []
-    weights: list[float] = []
+def estimated_rating(accuracy, acpl):
+    parts = []
+    weights = []
     if accuracy is not None:
         parts.append(_interp_anchors(float(accuracy), _EST_ACC_ANCHORS))
         weights.append(0.55)
@@ -263,26 +307,25 @@ def estimated_rating(accuracy, acpl) -> int | None:
     return int(round(max(400.0, min(3000.0, val))))
 
 
-def summarize_plies(plies: list[dict], color: str) -> dict:
-    """Aggregate accuracy / error counts for one side from analyzed plies."""
+def summarize_plies(plies: list, color: str) -> dict:
     mine = [p for p in plies if p.get("color") == color]
     n = len(mine)
     if n == 0:
         return {
             "moves": 0, "accuracy": None, "acpl": None, "labels": {},
             "errors": 0, "errors_per_100": None, "weighted_errors_per_100": None,
-            "brilliant": 0, "great": 0, "blunders": 0, "mistakes": 0, "inaccuracies": 0,
-            "best_rate": 0.0, "phase_accuracy": {}, "acc_std": None,
+            "brilliant": 0, "great": 0, "tricky": 0, "blunders": 0, "mistakes": 0,
+            "inaccuracies": 0, "best_rate": 0.0, "phase_accuracy": {}, "acc_std": None,
         }
     accs = [p["acc"] for p in mine if p.get("acc") is not None]
     cpls = [
         float(p["cp_loss_capped"]) if p.get("cp_loss_capped") is not None else float(p.get("cp_loss") or 0.0)
         for p in mine
     ]
-    labels: dict[str, int] = {}
+    labels = {}
     for p in mine:
         labels[p["label"]] = labels.get(p["label"], 0) + 1
-    phases: dict[str, list[float]] = {}
+    phases = {}
     for p in mine:
         ph = p.get("phase")
         if ph:
@@ -304,6 +347,7 @@ def summarize_plies(plies: list[dict], color: str) -> dict:
         "weighted_errors_per_100": round(100.0 * weighted / n, 2),
         "brilliant": labels.get("brilliant", 0),
         "great": labels.get("great", 0),
+        "tricky": labels.get("tricky", 0),
         "blunders": labels.get("blunder", 0),
         "mistakes": labels.get("mistake", 0) + labels.get("miss", 0),
         "inaccuracies": labels.get("inaccuracy", 0),

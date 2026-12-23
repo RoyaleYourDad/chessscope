@@ -38,8 +38,8 @@ from .features import (
 # ---------------------------------------------------------------------------
 LABELS = ["best", "excellent", "good", "inaccuracy", "mistake", "blunder"]
 ERR = ("inaccuracy", "mistake", "blunder")
-BANDS = {"excellent": (0.0, 3.0), "good": (3.0, 6.0), "inaccuracy": (6.0, 12.0),
-         "mistake": (12.0, 20.0), "blunder": (20.0, 1e9)}
+BANDS = {"excellent": (0.0, 2.0), "good": (2.0, 5.0), "inaccuracy": (5.0, 10.0),
+         "mistake": (10.0, 20.0), "blunder": (20.0, 1e9)}
 PRIOR = {"best": .34, "excellent": .30, "good": .16, "inaccuracy": .12, "mistake": .06, "blunder": .02}
 STATE_BANDS = [("winning", 80.0, 101.0), ("better", 60.0, 80.0), ("balanced", 40.0, 60.0),
                ("worse", 20.0, 40.0), ("losing", -1.0, 20.0)]
@@ -225,6 +225,7 @@ def _mixture(labels, alpha=6.0):
     c = {l: float(labels.get(l, 0)) for l in LABELS}
     c["mistake"] += float(labels.get("miss", 0))
     c["best"] += float(labels.get("brilliant", 0)) + float(labels.get("great", 0))
+    c["good"] += float(labels.get("tricky", 0))
     tot = sum(c.values())
     return {l: (c[l] + alpha * PRIOR[l]) / (tot + alpha) for l in LABELS}
 

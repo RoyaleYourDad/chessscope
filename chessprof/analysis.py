@@ -1,4 +1,4 @@
-﻿"""Stockfish game analysis: two-pass deep evaluation, motifs and features.
+"""Stockfish game analysis: two-pass deep evaluation, motifs and features.
 
 Pass 1 evaluates every position at base depth (MultiPV 2). Pass 2 detects
 suspicious / decisive / sharp positions from pass 1 and re-evaluates them (and
@@ -74,11 +74,14 @@ def _restart_engine() -> None:
 # ----------------------------------------------------------------------------
 # Signatures / cache paths
 # ----------------------------------------------------------------------------
+CLS_VERSION = "ep-v3"
+
+
 def preset_sig(preset_name: str) -> str:
     p = config.PRESETS[preset_name]
     raw = "|".join(str(x) for x in (
         config.VERSION, preset_name, p["base_depth"], p["critical_depth"],
-        p["base_multipv"], p["critical_multipv"], p["crit_threshold"], "analysis-v5",
+        p["base_multipv"], p["critical_multipv"], p["crit_threshold"], "analysis-v6-ep",
     ))
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
@@ -104,8 +107,14 @@ def load_analysis(username: str, game_id: str) -> dict | None:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None
-    if not isinstance(data, dict) or data.get("sig") not in _valid_sigs():
+    if not isinstance(data, dict) or not data.get("plies") or not data.get("positions"):
         return None
+    if data.get("cls") != CLS_VERSION:
+        try:
+            data = _reclassify(data, username)
+            p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
     return data
 
 
@@ -118,8 +127,15 @@ def load_all_analyses(username: str) -> dict[str, dict]:
     for p in d.glob("*.json"):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("game_id") and data.get("sig") in valid:
+            if isinstance(data, dict) and data.get("game_id") and data.get("plies") and data.get("positions"):
+                if data.get("cls") != CLS_VERSION:
+                    try:
+                        data = _reclassify(data, username)
+                        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    except Exception:
+                        pass
                 out[data["game_id"]] = data
+
         except Exception:
             continue
     return out
@@ -294,11 +310,12 @@ def analyze_game(
     # ---------------- Pass 2: pick critical positions for deep re-check -----
     critical: set[int] = set()
     crit_thr = float(preset["crit_threshold"])
+    single_pass = bool(preset.get("single_pass"))
     for i in range(n):
         b = boards[i]
         mover = "white" if b.turn == chess.WHITE else "black"
-        wb = metrics.winprob_mover(positions[i], mover)
-        wa = metrics.winprob_mover(positions[i + 1], mover)
+        wb = metrics.winprob_mover(positions[i], mover, rating=(game.get("user_rating") if mover == user_color else game.get("opp_rating")))
+        wa = metrics.winprob_mover(positions[i + 1], mover, rating=(game.get("user_rating") if mover == user_color else game.get("opp_rating")))
         drop = wb - wa
         played = move_objs[i].uci()
         pos_i = positions[i]
@@ -312,7 +329,7 @@ def analyze_game(
         mat_before = motifs.material(b, b.turn)
         mat_after = motifs.material(boards[i + 1], b.turn)
         sac_candidate = (mat_after - mat_before) <= -150
-        if suspect or sharp_best or sac_candidate:
+        if not single_pass and (suspect or sharp_best or sac_candidate):
             critical.add(i)
             critical.add(i + 1)
     critical_order = sorted(critical)
@@ -344,7 +361,8 @@ def analyze_game(
         san = mrec.get("san") or played
         phase = phase_of(b)
 
-        ev = metrics.move_eval(pos_b, pos_a, mover, played)
+        mover_rating = game.get("user_rating") if mover == user_color else game.get("opp_rating")
+        ev = metrics.move_eval(pos_b, pos_a, mover, played, rating=mover_rating)
 
         # Sacrifice detection (local + engine-PV based):
         #  * the played capture itself loses material by SEE, or
@@ -353,10 +371,12 @@ def analyze_game(
         reply_gain = motifs.reply_material_gain(b_after, reply_uci)
         played_desc = motifs.describe_move(b, mv)
         gain = played_desc.get("capture_gain")
-        sacrifice = bool((gain is not None and gain <= -150) or reply_gain >= 180)
+        _pv_line = [mv.uci()] + (pos_a["lines"][0]["pv"] if pos_a.get("lines") else [])
+        _sac_deltas = motifs.pv_material_profile(b, _pv_line, b.turn, max_plies=8)
+        sacrifice = motifs.is_sacrifice_profile(_sac_deltas, threshold=-180)
         if sacrifice and "Sacrifice" not in played_desc["tags"]:
             played_desc["tags"].append("Sacrifice")
-        cls = metrics.classify(ev, pos_b, sacrifice=sacrifice)
+
 
         best_desc = played_desc
         best_move = None
@@ -380,6 +400,23 @@ def analyze_game(
             if ((bgain is not None and bgain <= -150) or breply_gain >= 180) and "Sacrifice" not in best_desc["tags"]:
                 best_desc["tags"].append("Sacrifice")
 
+        prev_opp_error = bool(plies) and plies[-1]["color"] != mover and (
+            plies[-1]["severity"] in ("mistake", "blunder") or plies[-1]["label"] == "miss")
+        _sac_piece = b.piece_at(mv.from_square)
+        _already_lost = bool(_sac_piece and any(
+            motifs.PIECE_VAL[b.piece_at(a).piece_type] < motifs.PIECE_VAL[_sac_piece.piece_type]
+            for a in chess.scan_forward(b.attackers(not b.turn, mv.from_square).mask)))
+        piece_sacrifice = bool(sacrifice and not _already_lost and (
+            (_sac_piece is not None and _sac_piece.piece_type != chess.PAWN)
+            or (min(_sac_deltas) if _sac_deltas else 0) <= -250))
+        is_retreat = (chess.square_rank(mv.to_square) < chess.square_rank(mv.from_square)) if mover_bool == chess.WHITE else (chess.square_rank(mv.to_square) > chess.square_rank(mv.from_square))
+        is_recapture = bool(i > 0 and b.is_capture(mv) and move_objs[i - 1].to_square == mv.to_square)
+        cls = metrics.classify(
+            ev, pos_b, sacrifice=sacrifice, rating=mover_rating,
+            prev_opp_error=prev_opp_error, played_tags=played_desc["tags"],
+            best_tags=best_desc["tags"], piece_sacrifice=piece_sacrifice,
+            is_retreat=is_retreat, is_recapture=is_recapture,
+        )
         refute_tags: list[str] = []
         refute_san = None
         is_error_move = cls["severity"] in ("inaccuracy", "mistake", "blunder") or cls["missed_win"] or cls["missed_mate"]
@@ -460,6 +497,7 @@ def analyze_game(
             "missed_win": cls["missed_win"],
             "brilliant": cls["brilliant"],
             "great": cls["great"],
+            "tricky": cls["tricky"],
             "sacrifice": cls["sacrifice"],
             "only_move": cls["only_move"],
             "tags": played_desc["tags"],
@@ -498,6 +536,7 @@ def analyze_game(
         "game_id": game["id"],
         "username": username.lower(),
         "sig": sig,
+        "cls": CLS_VERSION,
         "preset": preset_name,
         "base_depth": preset["base_depth"],
         "critical_depth": preset["critical_depth"],
@@ -508,6 +547,8 @@ def analyze_game(
         "plies": plies,
         "summary": {
             "user_color": user_color,
+            "user_rating": game.get("user_rating"),
+            "opp_rating": game.get("opp_rating"),
             "user": user_sum,
             "opp": opp_sum,
             "opening_acc": opening_acc,
@@ -549,10 +590,131 @@ def is_analyzed(username: str, game_id: str, sig: str) -> bool:
         return False
     try:
         with open(p, "r", encoding="utf-8") as fh:
-            head = fh.read(400)
-        return f'"sig": "{sig}"' in head or f'"sig":"{sig}"' in head
+            head = fh.read()
+        return '"plies"' in head
     except Exception:
         return False
+
+
+def _reclassify(data: dict, username: str) -> dict:
+    # Re-apply the current classification model to STORED engine evals.
+    # No Stockfish involved: pure math over cached positions (milliseconds).
+    plies = data.get("plies") or []
+    positions = data.get("positions") or []
+    sm = data.get("summary") or {}
+    uc = sm.get("user_color") or "white"
+    ur = sm.get("user_rating")
+    orat = sm.get("opp_rating")
+    if ur is None or orat is None:
+        try:
+            from .fetch import load_game_record
+            rec = load_game_record(username, data.get("game_id") or "")
+            if rec:
+                ur = ur if ur is not None else rec.get("user_rating")
+                orat = orat if orat is not None else rec.get("opp_rating")
+        except Exception:
+            pass
+    for i, pl in enumerate(plies):
+        if i + 1 >= len(positions):
+            break
+        try:
+            b = chess.Board(positions[i]["fen"])
+            ba = chess.Board(positions[i + 1]["fen"])
+            mv = chess.Move.from_uci(pl["uci"])
+        except Exception:
+            continue
+        mover = pl.get("color") or ("white" if b.turn == chess.WHITE else "black")
+        rating = ur if mover == uc else orat
+        pos_b, pos_a = positions[i], positions[i + 1]
+        ev = metrics.move_eval(pos_b, pos_a, mover, pl["uci"], rating=rating)
+        reply_uci = pos_a["lines"][0]["move"] if pos_a.get("lines") else None
+        reply_gain = motifs.reply_material_gain(ba, reply_uci)
+        played_desc = motifs.describe_move(b, mv)
+        gain = played_desc.get("capture_gain")
+        _pv_line = [mv.uci()] + (pos_a["lines"][0]["pv"] if pos_a.get("lines") else [])
+        _sac_deltas = motifs.pv_material_profile(b, _pv_line, b.turn, max_plies=8)
+        sacrifice = motifs.is_sacrifice_profile(_sac_deltas, threshold=-180)
+        if sacrifice and "Sacrifice" not in played_desc["tags"]:
+            played_desc["tags"].append("Sacrifice")
+        best_desc = played_desc
+        if ev["best_uci"] and not ev["played_is_best"]:
+            try:
+                bm = chess.Move.from_uci(ev["best_uci"])
+                best_desc = motifs.describe_move(b, bm)
+                bpv = pos_b["lines"][0]["pv"] if pos_b.get("lines") else []
+                bg = best_desc.get("capture_gain")
+                brg = 0
+                if len(bpv) >= 2:
+                    bt = b.copy(stack=False)
+                    bt.push(bm)
+                    brg = motifs.reply_material_gain(bt, bpv[1])
+                if ((bg is not None and bg <= -150) or brg >= 180) and "Sacrifice" not in best_desc["tags"]:
+                    best_desc["tags"].append("Sacrifice")
+            except Exception:
+                best_desc = played_desc
+        prev = plies[i - 1] if i else None
+        prev_opp_error = bool(prev) and prev.get("color") != mover and (
+            prev.get("severity") in ("mistake", "blunder") or prev.get("label") == "miss")
+        sp = b.piece_at(mv.from_square)
+        _already_lost = bool(sp and any(
+            motifs.PIECE_VAL[b.piece_at(a).piece_type] < motifs.PIECE_VAL[sp.piece_type]
+            for a in chess.scan_forward(b.attackers(not b.turn, mv.from_square).mask)))
+        piece_sac = bool(sacrifice and not _already_lost and (
+            (sp is not None and sp.piece_type != chess.PAWN)
+            or (min(_sac_deltas) if _sac_deltas else 0) <= -250))
+        retreat = (chess.square_rank(mv.to_square) < chess.square_rank(mv.from_square)) if b.turn == chess.WHITE else (chess.square_rank(mv.to_square) > chess.square_rank(mv.from_square))
+        recapture = bool(i > 0 and b.is_capture(mv) and chess.Move.from_uci(plies[i - 1]["uci"]).to_square == mv.to_square)
+        cls = metrics.classify(
+            ev, pos_b, sacrifice=sacrifice, rating=rating,
+            prev_opp_error=prev_opp_error, played_tags=played_desc["tags"],
+            best_tags=best_desc["tags"], piece_sacrifice=piece_sac,
+            is_retreat=retreat, is_recapture=recapture,
+        )
+        pl.update({
+            "label": cls["label"], "severity": cls["severity"], "acc": ev["acc"],
+            "delta_win": ev["delta_win"], "win_before": ev["win_before"],
+            "win_after": ev["win_after"], "cp_loss": ev["cp_loss_capped"],
+            "missed_mate": cls["missed_mate"], "missed_win": cls["missed_win"],
+            "brilliant": cls["brilliant"], "great": cls["great"],
+            "tricky": cls["tricky"], "sacrifice": cls["sacrifice"],
+            "only_move": cls["only_move"], "tags": played_desc["tags"],
+            "missed_tags": best_desc["tags"] if not ev["played_is_best"] else [],
+        })
+        if pl.get("features"):
+            pl["features"]["sacrifice"] = bool(cls["sacrifice"])
+    us = metrics.summarize_plies(plies, uc)
+    ops = metrics.summarize_plies(plies, metrics.other_color(uc))
+    sm["user"] = us
+    sm["opp"] = ops
+    sm["opening_acc"] = (us.get("phase_accuracy") or {}).get("opening")
+    sm["user_rating"] = ur
+    sm["opp_rating"] = orat
+    data["summary"] = sm
+    data["cls"] = CLS_VERSION
+    return data
+
+
+def migrate_cached(username: str) -> int:
+    # Upgrade cached reviews to the current label model WITHOUT re-running
+    # Stockfish. Engine evals are kept forever, exactly like chess.com.
+    d = analysis_dir(username)
+    n = 0
+    if not d.exists():
+        return 0
+    for p in d.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or not data.get("plies") or data.get("cls") == CLS_VERSION:
+            continue
+        try:
+            data = _reclassify(data, username)
+            p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            n += 1
+        except Exception:
+            continue
+    return n
 
 
 def run_analysis(
@@ -578,6 +740,7 @@ def run_analysis(
     adir.mkdir(parents=True, exist_ok=True)
     sig = preset_sig(preset_name)
     preset = config.PRESETS[preset_name]
+    migrate_cached(username)
 
     def note(msg, **kw):
         if progress:

@@ -13,7 +13,7 @@ const S = {
   tab:localStorage.getItem("cs_tab")||"overview",
   profile:null, games:null, job:null, jobPoller:null, jobHidden:false,
   custom:null, customJob:null, customJobPoller:null, customJobHidden:false, customJobToken:null,
-  filters:loadFilters(), setup:{preset:"deep",tcs:[],color:"all",rated:true,period:"all",since:"",until:"",maxGames:"50",advanced:false,refresh:false},
+  filters:loadFilters(), setup:{preset:"standard",tcs:[],color:"all",rated:true,period:"all",since:"",until:"",maxGames:"50",advanced:false,refresh:false},
   gamesView:{result:"all",timeClass:"all",opening:"all",search:"",analyzedOnly:false,sort:"date_desc",limit:100},
   openingColor:"all", galleryFilter:"all",
   viewer:null, pz:null, play:null, playModel:null, playBusy:false, reportMd:null, reportKey:null,
@@ -25,6 +25,7 @@ const S = {
 const LABELS = {
   brilliant:{name:"Brilliant",v:"--lab-brilliant",sym:"!!"},
   great:{name:"Great",v:"--lab-great",sym:"!"},
+tricky:{name:"Tricky",v:"--lab-tricky",sym:"!?"},
   best:{name:"Best",v:"--lab-best",sym:"★"},
   excellent:{name:"Excellent",v:"--lab-excellent",sym:"✓"},
   good:{name:"Good",v:"--lab-good",sym:"✓"},
@@ -33,7 +34,7 @@ const LABELS = {
   miss:{name:"Miss",v:"--lab-miss",sym:"✗"},
   blunder:{name:"Blunder",v:"--lab-blunder",sym:"??"},
 };
-const LABEL_ORDER=["brilliant","great","best","excellent","good","inaccuracy","mistake","miss","blunder"];
+const LABEL_ORDER=["brilliant","great","best","excellent","good","tricky","inaccuracy","mistake","miss","blunder"];
 const TC_COLOR={bullet:"var(--ch-3)",blitz:"var(--ch-2)",rapid:"var(--ch-1)",daily:"var(--ch-4)",unknown:"var(--ch-4)"};
 const START_FEN="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -354,7 +355,7 @@ function renderBoard(fen,opts={}){
   const ranks=orient==="white"?[7,6,5,4,3,2,1,0]:[0,1,2,3,4,5,6,7];
   const files=orient==="white"?[0,1,2,3,4,5,6,7]:[7,6,5,4,3,2,1,0];
   const hl=opts.highlights||{},dots=opts.dots||[],last=opts.lastMove||[];
-  const checkSq=opts.check?kingSq(st.b,st.turn):-1;
+  const checkSq=(opts.check&&inCheck(st))?kingSq(st.b,st.turn):-1;
   let cells="";
   ranks.forEach((rk,ri)=>files.forEach((fl,fi)=>{
     const i=rk*8+fl,sq=idxSq(i),p=st.b[i];
@@ -372,7 +373,8 @@ function renderBoard(fen,opts={}){
   }));
   const overlay=(opts.arrows&&opts.arrows.length)?arrowSvg(opts.arrows,orient):"";
   const click=opts.clickHandler?` onclick="${opts.clickHandler}(event)"`:"";
-  return `<div class="board${opts.clickHandler?" clickable":""}"${click}>${cells}${overlay}</div>`;
+  const attrs=` data-orientation="${orient}"${opts.boardId?` data-board="${esc(opts.boardId)}"`:""}${opts.drag?` data-drag="${esc(opts.drag)}"`:""}`;
+  return `<div class="board${opts.clickHandler?" clickable":""}${opts.drag?" draggable":""}"${attrs}${click}>${cells}${overlay}</div>`;
 }
 
 /* ==========================================================================
@@ -389,6 +391,7 @@ function initStatic(){
   $("#btnResetFilters").addEventListener("click",resetFilters);
   document.addEventListener("click",e=>{if(S.userMenuOpen&&!e.target.closest("#userSwitch"))closeUserMenu();});
   document.addEventListener("keydown",onGlobalKey);
+  if(window.BoardFX){BoardFX.registerDrag("play",playDragProvider);BoardFX.registerDrag("puzzle",puzzleDragProvider);}
   setTheme(S.theme,true);
   initFilterControls();
 }
@@ -567,13 +570,17 @@ function renderView(){
   const p=S.profile;if(!p){render();return;}
   const fn=VIEWS[S.tab]||VIEWS.overview,root=$("#view");
   const ae=document.activeElement,aid=ae&&ae.id,selStart=ae&&ae.selectionStart,selEnd=ae&&ae.selectionEnd;
+  const quiet=!!S._quietRender;
+  root.classList.toggle("no-anim",quiet);
   try{root.innerHTML=fn(p);}
   catch(e){console.error(e);root.innerHTML=`<div class="card"><div class="empty"><div class="big">${icon("alert")}</div><div>Could not render this section: ${esc(e.message)}</div></div></div>`;}
   updateNav();updateJobChip();
   if(aid){const el=document.getElementById(aid);if(el){el.focus();try{if(selStart!=null)el.setSelectionRange(selStart,selEnd);}catch(e){}}}
   if(S.tab==="report")ensureReport();
   if(S.tab==="puzzles")updatePuzzleBoard();
+  if(S.tab==="play")playAfterRender();
 }
+function renderViewQuiet(){if(S._quietRender){renderView();return;}S._quietRender=true;try{renderView();}finally{S._quietRender=false;}}
 
 /* ---------- shared render helpers ---------- */
 const kpi=(label,value,sub,o={})=>`<div class="kpi"><div class="kpi-top"><span class="kpi-label">${label}</span>${o.ico?`<span class="kpi-ico">${icon(o.ico)}</span>`:""}</div><div class="kpi-value ${o.vc||""}">${value}</div>${sub?`<div class="kpi-sub">${sub}</div>`:""}</div>`;
@@ -1817,7 +1824,7 @@ VIEWS.games=function(p){const html=_gamesViewBase(p);setTimeout(updateGamesTable
    ========================================================================== */
 async function openViewer(gameId,plyTarget){
   if(S.viewer){if(S.viewer.autoTimer)clearInterval(S.viewer.autoTimer);if(S.viewer.timer)clearInterval(S.viewer.timer);}
-  S.viewer={gameId,loading:true,data:null,idx:0,playing:false,flipped:false,showBest:true,error:null,autoTimer:null,timer:null};
+  S.viewer={gameId,loading:true,data:null,idx:0,playing:false,flipped:false,showBest:true,error:null,autoTimer:null,timer:null,_lastIdx:null,_lastOrient:null};
   document.body.classList.add("modal-open");
   $("#modalRoot").innerHTML=`<div class="modal" id="gameModal"><div class="modal-backdrop" onclick="closeModal()"></div><div class="modal-card"><div class="modal-head"><div class="modal-title">Game review</div><button class="modal-close" onclick="closeModal()" aria-label="Close">✕</button></div><div class="modal-body"><div class="loading-wrap"><span class="spinner"></span> Loading game analysis…</div></div></div></div>`;
   try{
@@ -1832,7 +1839,7 @@ async function openViewer(gameId,plyTarget){
 async function openCustomViewer(token,plyTarget){
   if(S.viewer){if(S.viewer.autoTimer)clearInterval(S.viewer.autoTimer);if(S.viewer.timer)clearInterval(S.viewer.timer);}
   const vkey="custom:"+token;
-  S.viewer={gameId:vkey,loading:true,data:null,idx:0,playing:false,flipped:false,showBest:true,error:null,autoTimer:null,timer:null,custom:true,token};
+  S.viewer={gameId:vkey,loading:true,data:null,idx:0,playing:false,flipped:false,showBest:true,error:null,autoTimer:null,timer:null,custom:true,token,_lastIdx:null,_lastOrient:null};
   document.body.classList.add("modal-open");
   $("#modalRoot").innerHTML=`<div class="modal" id="gameModal"><div class="modal-backdrop" onclick="closeModal()"></div><div class="modal-card"><div class="modal-head"><div class="modal-title">Game review <span class="pill pill-blue">One-off PGN</span></div><button class="modal-close" onclick="closeModal()" aria-label="Close">✕</button></div><div class="modal-body"><div class="loading-wrap"><span class="spinner"></span> Loading game review…</div></div></div></div>`;
   try{
@@ -1911,6 +1918,7 @@ function renderViewer(){
     moveRows+=`<div class="mv-row"><div class="mv-num">${w.move_num}.</div>${mvBtn(w)}${mvBtn(b)}</div>`;
   }
   const scrollTop=cardEl.scrollTop;
+  const prevIdx=v._lastIdx,prevOrient=v._lastOrient;
   cardEl.innerHTML=`
   <div class="modal-head">
     <div><div class="modal-title">${g.custom?'<span class="pill pill-blue">One-off PGN</span> ':""}${esc(g.white.username)}${g.white.rating?` (${g.white.rating})`:""} vs ${esc(g.black.username)}${g.black.rating?` (${g.black.rating})`:""} <span class="badge badge-${esc(g.user_result)}">${esc(g.user_result)}</span></div>
@@ -1960,6 +1968,11 @@ function renderViewer(){
     const lr=list.getBoundingClientRect(),ar=active.getBoundingClientRect();
     if(ar.top<lr.top)list.scrollTop-=lr.top-ar.top+6;
     else if(ar.bottom>lr.bottom)list.scrollTop+=ar.bottom-lr.bottom+6;
+  }
+  v._lastIdx=idx;v._lastOrient=orient;
+  if(prevIdx!=null&&idx===prevIdx+1&&orient===prevOrient&&window.BoardFX&&idx>0){
+    const b=cardEl.querySelector(".viewer .board");
+    if(b)BoardFX.animateMove(b,{fenBefore:positions[idx-1].fen,fenAfter:pos.fen,uci:plies[idx-1].uci},{orientation:orient,duration:190});
   }
 }
 function evalGraphSvg(positions,plies,uc,curIdx){
@@ -2059,7 +2072,7 @@ function updatePuzzleBoard(){
   const arrows=[];
   if(st.solved||st.revealed){const bu=pz.best_uci||"";if(bu.length>=4)arrows.push({from:bu.slice(0,2),to:bu.slice(2,4),color:"var(--green)"});}
   const dots=st.sel?st.legal.map(m=>m.to):[];
-  el.innerHTML=renderBoard(pz.fen,{orientation:pz.user_color,highlights:hl,dots,arrows,check:true,clickHandler:(st.solved||st.revealed)?null:"puzzleBoardClick",coords:true})
+  el.innerHTML=renderBoard(pz.fen,{orientation:pz.user_color,highlights:hl,dots,arrows,check:true,clickHandler:(st.solved||st.revealed)?null:"puzzleBoardClick",drag:(st.solved||st.revealed||st.pending)?null:"puzzle",boardId:"puzzle",coords:true})
     +(st.pending?promoPopHtml(pz):"");
   const msg=$("#puzzleMsg");
   if(msg){
@@ -2097,6 +2110,27 @@ function puzzleBoardClick(ev){
   puzzleSubmit(st.sel,sq,null);
 }
 function puzzlePickPromo(t){const st=S.pz;if(!st.pending)return;const{from,to}=st.pending;st.pending=null;puzzleSubmit(from,to,t);}
+function puzzleDragProvider(){
+  ensurePz();const pz=pzCur(),st=S.pz;
+  if(!pz||!st||st.solved||st.revealed||st.pending)return {enabled:false};
+  const state=parseFen(pz.fen),mover=pz.user_color==="white"?"w":"b";
+  if(state.turn!==mover)return {enabled:false};
+  return {
+    enabled:true,
+    canDrag(sq){const p=state.b[sqIdx(sq)];return !!(p&&p.c===mover);},
+    targets(sq){return legalMoves(state,sqIdx(sq)).map(m=>idxSq(m.to));},
+    onDrop(from,to){puzzleDrop(from,to);}
+  };
+}
+function puzzleDrop(from,to){
+  ensurePz();const st=S.pz,pz=pzCur();if(!pz||st.solved||st.revealed||st.pending)return;
+  const state=parseFen(pz.fen),mover=pz.user_color==="white"?"w":"b";
+  const p=state.b[sqIdx(from)];if(!p||p.c!==mover)return;
+  const cands=legalMoves(state,sqIdx(from)).filter(m=>m.to===sqIdx(to));
+  if(!cands.length){return;}
+  if(cands.some(m=>m.promo)){st.sel=null;st.legal=[];st.wrong=null;st.pending={from,to};updatePuzzleBoard();return;}
+  puzzleSubmit(from,to,null);
+}
 function puzzleSubmit(from,to,promo){
   const st=S.pz,pz=pzCur();
   const uci=from+to+(promo||"");
@@ -2110,6 +2144,7 @@ function puzzleSubmit(from,to,promo){
   }else{
     st.wrong=[from,to];st.wrongDesc=`${from}–${to}${promo?"="+promo.toUpperCase():""}`;st.sel=null;st.legal=[];
     updatePuzzleBoard();
+    const b=$("#puzzleBoardWrap .board");if(b){b.classList.add("flash-bad");setTimeout(()=>b.classList.remove("flash-bad"),450);}
   }
 }
 function puzzleHint(){ensurePz();const st=S.pz;if(st.solved||st.revealed)return;st.hinted=true;st.wrong=null;updatePuzzleBoard();}
@@ -2164,14 +2199,426 @@ VIEWS.puzzles=function(p){
 
 
 /* ==========================================================================
-   PLAY THE CLONE — behavioral opponent built from every measured profile rate
+   PLAY — Local Human vs Human with live Stockfish review + behavioural clone
    ========================================================================== */
 function ensurePlay(){
-  if(!S.play) S.play={opponent:S.user||(S.users[0]&&S.users[0].username)||"",humanColor:"w",
+  if(!S.play) S.play={kind:localStorage.getItem("cs_play_kind")||"h2h",opponent:S.user||(S.users[0]&&S.users[0].username)||"",humanColor:"w",
     mode:"clone",timeControl:"",clock:true,seed:"",session:null,model:null,
-    selected:null,legal:[],pending:null,thinking:false,error:null,showModel:true,calib:null,loadingModel:false};
+    selected:null,legal:[],pending:null,thinking:false,error:null,showModel:true,calib:null,loadingModel:false,h2h:null};
+  if(!["h2h","clone"].includes(S.play.kind))S.play.kind="h2h";
   return S.play;
 }
+function playSetKind(kind){
+  const st=ensurePlay();kind=kind==="clone"?"clone":"h2h";if(st.kind===kind)return;
+  st.kind=kind;localStorage.setItem("cs_play_kind",kind);st.selected=null;st.legal=[];st.pending=null;S._playAnim=null;renderView();
+}
+function playKindBar(st){
+  return `<div class="play-kind" role="tablist" aria-label="Game type">
+    <button class="play-kind-btn ${st.kind==="h2h"?"active":""}" role="tab" aria-selected="${st.kind==="h2h"}" onclick="playSetKind('h2h')"><b>Local Human vs Human</b><span>Two players, one board · live Stockfish review after every move</span></button>
+    <button class="play-kind-btn ${st.kind==="clone"?"active":""}" role="tab" aria-selected="${st.kind==="clone"}" onclick="playSetKind('clone')"><b>Play the clone</b><span>Face a behavioural replica built from your analyzed games</span></button>
+  </div>`;
+}
+function playAfterRender(){
+  const a=S._playAnim;if(!a)return;S._playAnim=null;
+  if(!a.steps||!a.steps.length||!window.BoardFX)return;
+  const board=$("#view .board[data-board='play']")||$("#view .board");
+  if(board){S._playAnimAt=Date.now();BoardFX.animateSequence(board,a.steps,{orientation:a.orientation||board.dataset.orientation||"white",duration:a.duration||(a.steps.length>1?140:190)});}
+}
+function fenAfterUci(fen,uci){
+  if(!fen||!uci||uci.length<4)return null;
+  const st=parseFen(fen);
+  const m=legalMoves(st).find(x=>x.from===sqIdx(uci.slice(0,2))&&x.to===sqIdx(uci.slice(2,4))&&(!x.promo||x.promo===uci[4]));
+  return m?toFen(applyMove(st,m)):null;
+}
+
+/* ---------- Local Human vs Human ---------- */
+function makeH2H(reset){
+  const old=S.play&&S.play.h2h;
+  const keep=!reset&&old?{orientation:old.orientation,autoFlip:old.autoFlip,analysisOn:old.analysisOn,depth:old.depth,showBest:old.showBest}:{};
+  return Object.assign({id:Date.now().toString(36)+Math.random().toString(36).slice(2,7),startFen:START_FEN,fen:START_FEN,
+    positions:[START_FEN],evals:[null],moves:[],selected:null,legal:[],pending:null,
+    orientation:"white",autoFlip:false,analysisOn:true,depth:12,showBest:true,
+    status:"playing",winner:null,endReason:"",reviewIdx:null,error:null},keep);
+}
+function ensureH2H(){const st=ensurePlay();if(!st.h2h)st.h2h=makeH2H(true);return st.h2h;}
+function h2hLive(s){return s.reviewIdx==null||s.reviewIdx>=s.moves.length;}
+function h2hViewPly(s){return s.reviewIdx==null?s.moves.length:clamp(s.reviewIdx,0,s.moves.length);}
+function h2hCanMove(s){return !!s&&s.status==="playing"&&h2hLive(s)&&!s.pending;}
+function h2hTurn(s){return parseFen(s.positions[s.positions.length-1]||START_FEN).turn;}
+function h2hColorName(c){return c==="w"?"White":"Black";}
+function h2hPosKey(fen){return String(fen||"").split(/\s+/).slice(0,4).join(" ");}
+function h2hInsufficient(b){
+  let minors=0,bishops=[],other=false;
+  for(let i=0;i<64;i++){const p=b[i];if(!p||p.t==="k")continue;if(p.t==="n"||p.t==="b"){minors++;if(p.t==="b")bishops.push(((i%8)+(i>>3))%2);}else other=true;}
+  if(other)return false;
+  if(minors<=1)return true;
+  return bishops.length===minors&&bishops.every(c=>c===bishops[0]);
+}
+function h2hStatusText(s){
+  if(s.status==="checkmate")return "Checkmate — "+h2hColorName(s.winner)+" wins";
+  if(s.status==="stalemate")return "Draw — stalemate";
+  if(s.status==="resigned")return h2hColorName(s.winner)+" wins by resignation";
+  if(s.status==="draw")return "Draw"+(s.endReason?" — "+s.endReason.toLowerCase():"");
+  return h2hColorName(h2hTurn(s))+" to move";
+}
+function h2hDragSpec(){
+  const s=ensureH2H();
+  if(!h2hCanMove(s))return {enabled:false};
+  const state=parseFen(s.fen),turn=state.turn;
+  return {enabled:true,
+    canDrag(sq){const p=state.b[sqIdx(sq)];return !!(p&&p.c===turn);},
+    targets(sq){return legalMoves(state,sqIdx(sq)).map(m=>idxSq(m.to));},
+    onDrop(from,to){h2hDrop(from,to);}
+  };
+}
+function h2hDrop(fromSq,toSq){
+  const s=ensureH2H();if(!h2hCanMove(s))return;
+  const state=parseFen(s.fen),p=state.b[sqIdx(fromSq)];if(!p||p.c!==state.turn)return;
+  const all=legalMoves(state,sqIdx(fromSq)),cands=all.filter(m=>m.to===sqIdx(toSq));
+  if(!cands.length)return;
+  if(cands.some(m=>m.promo)){s.selected=fromSq;s.legal=all.map(m=>m.to);s.pending={from:fromSq,to:toSq};renderView();return;}
+  h2hSubmit(fromSq,toSq,null);
+}
+function h2hBoardClick(ev){
+  const s=ensureH2H();if(!h2hCanMove(s))return;
+  const sqEl=ev.target.closest(".sq");if(!sqEl)return;
+  const sq=sqEl.dataset.sq,i=sqIdx(sq),state=parseFen(s.fen);
+  if(s.selected){
+    if(s.selected===sq){s.selected=null;s.legal=[];renderView();return;}
+    const cands=legalMoves(state,sqIdx(s.selected)).filter(m=>m.to===i);
+    if(cands.length){h2hDrop(s.selected,sq);return;}
+  }
+  const p=state.b[i];
+  if(p&&p.c===state.turn){s.selected=sq;s.legal=legalMoves(state,i).map(m=>m.to);}
+  else{s.selected=null;s.legal=[];}
+  renderView();
+}
+function h2hPromoHtml(){
+  const s=ensureH2H(),c=h2hTurn(s);
+  return `<div class="promo-pop">${["q","r","b","n"].map(t=>`<button onclick="h2hPickPromo('${t}')" title="Promote to ${t.toUpperCase()}">${pieceImg(c,t)}</button>`).join("")}<button onclick="S.play.h2h.pending=null;renderView()" title="Cancel">✕</button></div>`;
+}
+function h2hPickPromo(t){const s=ensureH2H();if(!s.pending)return;const{from,to}=s.pending;s.pending=null;h2hSubmit(from,to,t);}
+function h2hSubmit(from,to,promo){
+  const s=ensureH2H();if(!s||s.status!=="playing"||s.pending)return;
+  const state=parseFen(s.fen);if(state.turn!==state.turn)return;
+  const all=legalMoves(state,sqIdx(from)),cands=all.filter(m=>m.to===sqIdx(to));
+  let m=null;
+  if(promo)m=cands.find(x=>x.promo===promo);
+  else m=cands.find(x=>!x.promo)||cands[0];
+  if(!m)return;
+  const fenBefore=s.fen,san=sanFor(state,m),next=applyMove(state,m),fenAfter=toFen(next);
+  const moverColor=state.turn==="w"?"white":"black";
+  const uci=m.from!==undefined?idxSq(m.from)+idxSq(m.to)+(m.promo||""):"";
+  const nextLegal=legalMoves(next);let status="playing",winner=null,endReason="";
+  if(!nextLegal.length){
+    if(inCheck(next)){status="checkmate";winner=moverColor;endReason="Checkmate";}
+    else{status="stalemate";endReason="Stalemate";}
+  }else if(next.half>=100){status="draw";endReason="Fifty-move rule";}
+  else if(h2hInsufficient(next.b)){status="draw";endReason="Insufficient material";}
+  else{
+    const key=h2hPosKey(fenAfter);
+    const repeats=s.positions.slice(1).filter(f=>h2hPosKey(f)===key).length+1;
+    if(repeats>=3){status="draw";endReason="Threefold repetition";}
+  }
+  const entry={ply:s.moves.length+1,moveNum:state.full,color:moverColor,san,uci,fenBefore,fenAfter,status:s.analysisOn?"pending":"off",label:null,error:null};
+  s.moves.push(entry);s.positions.push(fenAfter);s.evals[s.moves.length]=null;
+  s.fen=fenAfter;s.selected=null;s.legal=[];s.pending=null;s.reviewIdx=null;s.error=null;
+  s.status=status;s.winner=winner;s.endReason=endReason;
+  if(s.autoFlip&&status==="playing")s.orientation=next.turn==="w"?"white":"black";
+  const idx=s.moves.length-1,gameId=s.id;
+  S._playAnim={steps:[{fenBefore,fenAfter,uci}],orientation:s.orientation,duration:190};
+  renderView();
+  if(status!=="playing"){setTimeout(()=>{if(S.play&&S.play.h2h&&S.play.h2h.id===gameId)toast(h2hStatusText(s),"good");},220);}
+  if(s.analysisOn)h2hAnalyze(gameId,idx);
+}
+async function h2hAnalyze(gameId,idx){
+  const st=ensurePlay();let s=st.h2h;if(!s||s.id!==gameId)return;
+  const entry=s.moves[idx];if(!entry||entry.status==="done"||entry.status==="running")return;
+  if(S.demo||S.offline){
+    entry.status="error";entry.error="Live analysis needs the local ChessScope server with Stockfish (run.bat). Your moves still work normally.";
+    h2hAnalysisArrived();return;
+  }
+  entry.status="running";entry.error=null;s.error=null;const token=(entry._token=(entry._token||0)+1);
+  h2hAnalysisArrived();
+  const prev=idx>0?s.moves[idx-1]:null;
+  const prevError=!!prev&&prev.status==="done"&&(prev.label==="miss"||prev.severity==="mistake"||prev.severity==="blunder");
+  try{
+    const depth=clamp(Number(s.depth)||12,6,18);
+    const res=await fetch("/api/live/analyze",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({fen:entry.fenBefore,uci:entry.uci,depth,prev_error:prevError})});
+    let data=null;try{data=await res.json();}catch(e){}
+    if(!res.ok)throw new Error((data&&data.error)||("Live analysis failed ("+res.status+")"));
+    const cur=S.play&&S.play.h2h;
+    if(!cur||cur.id!==gameId||cur.moves[idx]!==entry||entry._token!==token)return;
+    entry.status="done";entry.error=null;entry.san=data.san||entry.san;
+    entry.label=data.move.label;entry.severity=data.move.severity;entry.acc=data.move.acc;
+    entry.deltaWin=data.move.delta_win;entry.cpLoss=data.move.cp_loss;
+    entry.move=data.move;entry.before=data.before;entry.after=data.after;entry.eval=data.eval;
+    cur.evals[idx]=data.before?{cp:data.before.cp,mate:data.before.mate}:null;
+    cur.evals[idx+1]={cp:data.after.cp,mate:data.after.mate};
+    cur.error=null;
+  }catch(e){
+    const cur=S.play&&S.play.h2h;
+    if(!cur||cur.id!==gameId||cur.moves[idx]!==entry||entry._token!==token)return;
+    entry.status="error";entry.error=e.message||"Live analysis failed";
+  }
+  h2hAnalysisArrived();
+}
+function h2hAnalysisArrived(){
+  if(!S.profile||S.tab!=="play")return;
+  const st=ensurePlay();if(st.kind!=="h2h")return;
+  const s=st.h2h;if(!s||!h2hLive(s)||s.pending)return;
+  if(document.body.classList.contains("dragging-piece")||(S._playAnimAt&&Date.now()-S._playAnimAt<240)){
+    clearTimeout(S._h2hUiTimer);S._h2hUiTimer=setTimeout(h2hAnalysisArrived,120);return;
+  }
+  renderViewQuiet();
+}
+function h2hAnalyseMove(idx){
+  const s=ensureH2H(),e=s.moves[idx];if(!e||e.status==="running"||e.status==="done")return;
+  s.analysisOn=true;e.status="pending";h2hAnalyze(s.id,idx);
+}
+function h2hNewGame(){
+  const st=ensurePlay();S._playAnim=null;st.h2h=makeH2H(true);st.pending=null;renderView();toast("New local game — White to move","good");
+}
+function h2hUndo(){
+  const s=ensureH2H();if(!s.moves.length)return;
+  s.moves.pop();s.positions.pop();
+  if(!s.moves.length){s.evals=[null];}else{s.evals=s.evals.slice(0,s.moves.length+1);}
+  s.fen=s.positions[s.positions.length-1]||START_FEN;s.status="playing";s.winner=null;s.endReason="";
+  s.reviewIdx=null;s.selected=null;s.legal=[];s.pending=null;s.error=null;S._playAnim=null;
+  renderViewQuiet();toast("Move taken back","good");
+}
+function h2hResign(){
+  const s=ensureH2H();if(s.status!=="playing")return;
+  const turn=h2hTurn(s);if(!confirm(h2hColorName(turn)+" resigns the game?"))return;
+  s.status="resigned";s.winner=opp(turn);s.endReason="Resignation";s.selected=null;s.legal=[];s.pending=null;
+  renderViewQuiet();toast(h2hColorName(s.winner)+" wins by resignation","good");
+}
+function h2hFlip(){const s=ensureH2H();s.orientation=s.orientation==="black"?"white":"black";renderViewQuiet();}
+function h2hSetAutoFlip(on){ensureH2H().autoFlip=!!on;}
+function h2hSetShowBest(on){ensureH2H().showBest=!!on;renderViewQuiet();}
+function h2hSetAnalysis(on){
+  const s=ensureH2H();s.analysisOn=!!on;
+  const todo=s.moves.filter(m=>m.status==="off"||m.status==="error"||m.status==="pending");
+  if(s.analysisOn&&todo.length){
+    todo.forEach(m=>{m.status="pending";});
+    renderViewQuiet();
+    todo.forEach(m=>h2hAnalyze(s.id,m.ply-1));
+  }else renderViewQuiet();
+}
+function h2hSetDepth(v){
+  const s=ensureH2H();s.depth=clamp(Number(v)||12,6,18);const last=s.moves[s.moves.length-1];
+  if(s.analysisOn&&last&&last.status==="error"){last.status="pending";h2hAnalyze(s.id,s.moves.length-1);}
+}
+function h2hReview(ply){
+  const s=ensureH2H();const n=s.moves.length;ply=clamp(Number(ply)||0,0,n);
+  s.reviewIdx=ply>=n?null:ply;s.selected=null;s.legal=[];s.pending=null;renderViewQuiet();
+}
+function h2hGraphClick(ev){
+  const s=ensureH2H();if(!s.moves.length)return;
+  const svg=$("#h2hEvalGraph");if(!svg)return;
+  const rect=svg.getBoundingClientRect(),frac=clamp((ev.clientX-rect.left)/rect.width,0,1);
+  h2hReview(Math.round(frac*s.moves.length));
+}
+function h2hCopyFen(){
+  const s=ensureH2H();const fen=s.positions[h2hViewPly(s)]||START_FEN;
+  const done=()=>toast("FEN copied to clipboard","good");
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(fen).then(done,()=>fallbackCopy(fen,done));
+  else fallbackCopy(fen,done);
+}
+function h2hExportPgn(){
+  const s=ensureH2H();if(!s.moves.length){toast("No moves yet","bad");return;}
+  const res=(s.status==="checkmate"||s.status==="resigned")?(s.winner==="white"?"1-0":"0-1"):s.status==="playing"?"*":"1/2-1/2";
+  let mv="";s.moves.forEach((x,i)=>{if(i%2===0)mv+=(Math.floor(i/2)+1)+". ";mv+=x.san+" ";});
+  const pgn=[`[Event "ChessScope local game"]`,`[Site "Local board"]`,`[Date "${new Date().toISOString().slice(0,10).replace(/-/g,".")}"]`,
+    `[White "White"]`,`[Black "Black"]`,`[Result "${res}"]`,`[Annotator "ChessScope live analysis"]`].join("\n")+"\n\n"+mv+res+"\n";
+  triggerDownload(new Blob([pgn],{type:"application/x-chess-pgn"}),`localscope_${s.id}.pgn`);
+}
+function h2hBestArrow(s,viewPly){
+  if(!s.showBest)return null;
+  let bu=null;
+  if(viewPly<s.moves.length){const next=s.moves[viewPly];bu=next&&next.before&&next.before.best_uci;}
+  else{const last=s.moves[s.moves.length-1];bu=last&&last.after&&last.after.best_uci;}
+  return bu&&bu.length>=4?bu.slice(0,4):null;
+}
+function h2hEvalBarHtml(s,ply){
+  const ev=s.evals[ply],has=!!(ev&&ev.cp!=null);
+  const wp=has?winprobWhite(ev):50,txt=has?fmtEval(ev.cp,ev.mate):"…";
+  return `<div class="h2h-eval-col"><div class="evalbar" title="Evaluation, White's perspective"><div class="evalbar-fill" style="height:${clamp(wp,0,100).toFixed(1)}%"></div></div><div class="evalbar-label">${esc(txt)}</div></div>`;
+}
+function h2hEvalGraphSvg(s,viewPly){
+  const W=600,H=128,padL=8,padR=8,padT=10,padB=14,n=s.moves.length;
+  const X=i=>padL+(n?i/n:0)*(W-padL-padR),Y=wp=>padT+(1-clamp(wp,0,100)/100)*(H-padT-padB);
+  const wps=[];for(let i=0;i<=n;i++){const ev=s.evals[i];wps.push(ev&&ev.cp!=null?winprobWhite(ev):50);}
+  const pts=wps.map((wp,i)=>`${X(i).toFixed(1)},${Y(wp).toFixed(1)}`).join(" ");
+  const area=`M ${X(0).toFixed(1)} ${Y(wps[0]).toFixed(1)} `+wps.map((wp,i)=>`L ${X(i).toFixed(1)} ${Y(wp).toFixed(1)}`).join(" ")+` L ${X(n).toFixed(1)} ${(H-padB).toFixed(1)} L ${X(0).toFixed(1)} ${(H-padB).toFixed(1)} Z`;
+  let dots="";
+  s.moves.forEach((p,i)=>{if(p.status!=="done")return;const lab=p.label;
+    if(["blunder","miss"].includes(lab))dots+=`<circle cx="${X(i+1).toFixed(1)}" cy="${Y(wps[i+1]).toFixed(1)}" r="3" style="fill:${lab==="miss"?"var(--lab-miss)":"var(--red)"}"/>`;
+    else if(["brilliant","great"].includes(lab))dots+=`<circle cx="${X(i+1).toFixed(1)}" cy="${Y(wps[i+1]).toFixed(1)}" r="3" style="fill:var(--green)"/>`;});
+  const ci=clamp(viewPly,0,n);
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" id="h2hEvalGraph" onclick="h2hGraphClick(event)" style="width:100%;height:128px;display:block">
+    <rect x="0" y="0" width="${W}" height="${H}" style="fill:var(--inset)" opacity=".5"/>
+    <line x1="${padL}" y1="${Y(50).toFixed(1)}" x2="${W-padR}" y2="${Y(50).toFixed(1)}" class="grid-line" stroke-dasharray="4 4"/>
+    <path d="${area}" style="fill:var(--green)" opacity=".1"/>
+    <polyline points="${pts}" fill="none" style="stroke:var(--green)" stroke-width="1.8" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    ${dots}
+    <line x1="${X(ci).toFixed(1)}" y1="${padT-4}" x2="${X(ci).toFixed(1)}" y2="${H-padB+2}" style="stroke:var(--ink)" stroke-width="1.3" vector-effect="non-scaling-stroke"/>
+    <circle cx="${X(ci).toFixed(1)}" cy="${Y(wps[ci]).toFixed(1)}" r="4" style="fill:var(--surface);stroke:var(--ink)" stroke-width="1.5"/>
+  </svg>`;
+}
+function h2hMoveListHtml(s,viewPly){
+  let rows="";
+  for(let i=0;i<s.moves.length;i+=2){
+    const w=s.moves[i],b=s.moves[i+1];
+    const mvBtn=m=>{if(!m)return "<span></span>";
+      const busy=m.status==="running"||m.status==="pending";
+      const sym=busy?'<span class="mv-busy"></span>':`<span class="sym ${m.label?"lab-"+esc(m.label):""}">${(LABELS[m.label]||{}).sym||""}</span>`;
+      return `<button class="mv ${viewPly===m.ply?"active":""} ${m.color==="white"?"":"op"}" onclick="h2hReview(${m.ply})" title="${m.status==="done"?esc(labelName(m.label))+" · accuracy "+fmtNum(m.acc,1)+"%":"Review position after "+esc(m.san)}">${m.label?labSpan(m.label,m.san):esc(m.san)}${sym}</button>`;};
+    rows+=`<div class="mv-row"><div class="mv-num">${w.moveNum}.</div>${mvBtn(w)}${mvBtn(b)}</div>`;
+  }
+  return rows||'<div class="empty">No moves yet — drag a piece or click it to begin.</div>';
+}
+function h2hSideSummary(s,color){
+  const ms=s.moves.filter(m=>m.color===color&&m.status==="done"&&m.acc!=null);
+  const n=ms.length;const avg=k=>n?ms.reduce((a,m)=>a+(Number(m[k])||0),0)/n:null;
+  const counts={best:0,great:0,brilliant:0,inacc:0,mistake:0,blunder:0};
+  ms.forEach(m=>{const l=m.label;
+    if(l==="best"||l==="excellent")counts.best++;
+    else if(l==="great")counts.great++;
+    else if(l==="brilliant")counts.brilliant++;
+    else if(l==="inaccuracy"||l==="tricky")counts.inacc++;
+    else if(l==="mistake"||l==="miss")counts.mistake++;
+    else if(l==="blunder")counts.blunder++;});
+  const acc=avg("acc"),acpl=avg("cpLoss");
+  return {n,acc,acpl,counts,est:(acc!=null&&n>=8)?estElo(acc,acpl):null};
+}
+function h2hSummaryHtml(s){
+  const active=s.status==="playing"&&h2hLive(s)?h2hTurn(s):null;
+  return `<div class="live-summary">${["white","black"].map(color=>{
+    const c=color==="white"?"w":"b",d=h2hSideSummary(s,color);
+    return `<div class="live-side ${active===c?"active":""}">
+      <div class="live-side-head"><span class="h2h-dot ${color}"></span><b>${color==="white"?"White":"Black"}</b>${active===c?'<span class="pill pill-green">to move</span>':""}<span class="live-side-est" title="Rough estimate from accuracy and centipawn loss, not a rating">${d.est!=null?"~"+d.est+" Elo":""}</span></div>
+      <div class="live-side-acc">${d.acc!=null?fmtNum(d.acc,1)+"%":"—"}<span>accuracy</span></div>
+      <div class="live-side-sub">${d.n} analyzed move${d.n===1?"":"s"} · ${d.acpl!=null?fmtNum(d.acpl,0)+" cp avg loss":"no moves yet"}</div>
+      <div class="live-chips">
+        <span class="live-chip hi">Best ${d.counts.best}</span>
+        ${d.counts.great?`<span class="live-chip great">Great ${d.counts.great}</span>`:""}
+        ${d.counts.brilliant?`<span class="live-chip brilliant">Brilliant ${d.counts.brilliant}</span>`:""}
+        <span class="live-chip ${d.counts.inacc?"inacc":""}">Inaccuracies ${d.counts.inacc}</span>
+        <span class="live-chip ${d.counts.mistake?"mistake":""}">Mistakes ${d.counts.mistake}</span>
+        <span class="live-chip ${d.counts.blunder?"blunder":""}">Blunders ${d.counts.blunder}</span>
+      </div>
+    </div>`;}).join("")}</div>`;
+}
+function h2hVerdictHtml(s,viewPly,live){
+  const mv=viewPly>0?s.moves[viewPly-1]:null;
+  if(!mv){
+    if(!live)return `<div class="live-empty"><div class="live-empty-ico">${icon("engine")}</div><div><b>Starting position.</b><br>Choose a move in the move list or press Return to live to continue the game.</div></div>`;
+    return `<div class="live-empty"><div class="live-empty-ico">${icon("engine")}</div><div><b>Live analysis is ready.</b><br>Make a move and Stockfish will grade it here — verdict, eval swing, accuracy, best move and refutation.${s.analysisOn?"":"<br><span class=\"warn\">Live analysis is currently off.</span>"}</div></div>`;
+  }
+  const head=`<div class="live-head"><div class="live-move">${mv.moveNum}${mv.color==="white"?".":"…"} ${esc(mv.san)}</div>${mv.label?`<span class="live-badge lab-${esc(mv.label)}">${esc(labelName(mv.label))} ${(LABELS[mv.label]||{}).sym||""}</span>`:""}<span class="pill">${mv.color==="white"?"White":"Black"}</span>${viewPly<s.moves.length?'<span class="pill pill-blue">Reviewing</span>':""}</div>`;
+  if(mv.status==="off"||(!s.analysisOn&&mv.status!=="done"&&mv.status!=="running"&&mv.status!=="error")){
+    return head+`<div class="callout mt8">Live analysis is off for this move. <button class="link-btn" onclick="h2hAnalyseMove(${mv.ply-1})">Analyse it now</button></div>`;
+  }
+  if(mv.status==="pending"||mv.status==="running"){
+    return head+`<div class="live-thinking"><span class="spinner"></span><div><b>Stockfish is analysing this move…</b><br><span class="small muted">Searching depth ${esc(s.depth)}. The board is already live — keep playing while it finishes.</span></div></div>`;
+  }
+  if(mv.status==="error"){
+    return head+`<div class="callout callout-bad mt8"><b>Live analysis failed.</b> ${esc(mv.error||"Unknown error")}</div><button class="btn btn-soft btn-sm mt8" onclick="h2hAnalyseMove(${mv.ply-1})">Retry analysis</button>`;
+  }
+  const m=mv.move||{},br=mv.before||{},af=mv.after||{};
+  const evalB=br.cp!=null?fmtEval(br.cp,br.mate):"—",evalA=mv.eval&&mv.eval.cp!=null?fmtEval(mv.eval.cp,mv.eval.mate):"—";
+  const pvBefore=(br.pv_san&&br.pv_san.length)?br.pv_san.join(" "):"";
+  const pvAfter=(af.pv_san&&af.pv_san.length)?af.pv_san.join(" "):"";
+  const themes=m.themes||[],tags=(m.tags||[]).filter(t=>!themes.includes(t));
+  const allTags=[...themes,...tags];
+  const depth=(br.depth||af.depth||s.depth);
+  const better=!m.played_is_best&&m.best_san
+    ? `<div class="live-better"><b>Better was <span class="good">${esc(m.best_san)}</span></b>${m.refute_san?` — after ${esc(mv.san)}, the best reply is <b>${esc(m.refute_san)}</b>.`:"."}</div>`
+    : `<div class="live-better"><b>Engine's top choice.</b>${m.refute_san?` Best reply: <b>${esc(m.refute_san)}</b>.`:""}</div>`;
+  const posCls=m.delta_win>=10?"bad":m.delta_win<=1?"good":"";
+  return `${head}
+    <div class="live-eval-row"><span class="live-eval-before">${esc(evalB)}</span><span class="live-arrow">→</span><b class="live-eval-after">${esc(evalA)}</b><span class="small muted">White POV · depth d${esc(depth)}</span></div>
+    <div class="md-grid live-grid">
+      <div><div class="md-k">Accuracy</div><div class="md-v">${fmtNum(m.acc,1)}%</div></div>
+      <div><div class="md-k">Centipawn loss</div><div class="md-v">${fmtNum(m.cp_loss,0)}</div></div>
+      <div><div class="md-k">Win probability</div><div class="md-v">${fmtNum(m.win_before,1)}% → ${fmtNum(m.win_after,1)}% <span class="${posCls}">(${fmtSigned(-m.delta_win,1)})</span></div></div>
+      <div><div class="md-k">Engine best</div><div class="md-v ${m.played_is_best?"good":"accent"}">${esc(m.best_san||"—")}${m.played_is_best?" ✓":""}</div></div>
+      <div><div class="md-k">Opponent best reply</div><div class="md-v">${esc(m.refute_san||"—")}</div></div>
+      <div><div class="md-k">Evaluation after</div><div class="md-v">${esc(evalA)}</div></div>
+    </div>
+    ${better}
+    <div class="live-pv"><div class="md-k">Engine line from the position before ${esc(mv.san)}</div><div class="mono live-pv-text">${esc(pvBefore||"—")}</div>${pvAfter?`<div class="md-k" style="margin-top:8px">Best play after ${esc(mv.san)}</div><div class="mono live-pv-text">${esc(pvAfter)}</div>`:""}</div>
+    ${allTags.length?`<div class="md-tags">${themes.map(t=>`<span class="tag theme">${esc(t)}</span>`).join("")}${tags.map(t=>`<span class="tag motif">${esc(t)}</span>`).join("")}</div>`:""}`;
+}
+function playH2HView(p){
+  const st=ensurePlay(),s=ensureH2H();
+  const viewPly=h2hViewPly(s),live=viewPly===s.moves.length;
+  const fen=s.positions[viewPly]||START_FEN,state=parseFen(fen);
+  const canMove=h2hCanMove(s),orient=s.orientation==="black"?"black":"white",turn=h2hTurn(s);
+  const activeTurn=(s.status==="playing"&&live)?turn:null;
+  const mv=viewPly>0?s.moves[viewPly-1]:null;
+  const hl={};if(s.selected&&live)hl[s.selected]="sel";
+  const dots=(s.selected&&live)?s.legal:[];
+  const badge=(mv&&mv.label&&mv.uci)?{sq:mv.uci.slice(2,4),label:mv.label}:null;
+  const arrows=[];const bu=h2hBestArrow(s,viewPly);
+  if(bu)arrows.push({from:bu.slice(0,2),to:bu.slice(2,4),color:"var(--green)"});
+  const lastMove=(mv&&mv.uci)?[mv.uci.slice(0,2),mv.uci.slice(2,4)]:[];
+  const boardHtml=renderBoard(fen,{orientation:orient,highlights:hl,dots,lastMove,check:true,arrows,badge,
+    clickHandler:canMove?"h2hBoardClick":null,drag:canMove?"play":null,boardId:"play",coords:true})+(s.pending?h2hPromoHtml():"");
+  const statusCls=s.status==="playing"?"pill-green":s.status==="draw"||s.status==="stalemate"?"pill-amber":"pill-blue";
+  const players=`<div class="h2h-players">
+      <div class="h2h-player ${activeTurn==="w"?"active":""}"><span class="h2h-dot white"></span><div><b>White</b><span>${activeTurn==="w"?"to move":(s.winner==="white"?"winner":"")}</span></div></div>
+      <div class="h2h-vs">vs</div>
+      <div class="h2h-player ${activeTurn==="b"?"active":""}"><span class="h2h-dot black"></span><div><b>Black</b><span>${activeTurn==="b"?"to move":(s.winner==="black"?"winner":"")}</span></div></div>
+    </div>`;
+  const depthOpts=[[10,"10 · Fast"],[12,"12 · Balanced"],[14,"14 · Sharp"],[16,"16 · Deep"]].map(([v,l])=>`<option value="${v}" ${Number(s.depth)===v?"selected":""}>${l}</option>`).join("");
+  setTimeout(()=>{const list=$("#h2hMoveList");if(!list)return;const active=$("#h2hMoveList .mv.active");if(!active)return;const lr=list.getBoundingClientRect(),ar=active.getBoundingClientRect();if(ar.top<lr.top)list.scrollTop-=lr.top-ar.top+6;else if(ar.bottom>lr.bottom)list.scrollTop+=ar.bottom-lr.bottom+6;},0);
+  return `
+  ${sec("Play chess","Local pass-and-play with live Stockfish review after every move — or test your game against a behavioural clone.",`<span class="pill ${statusCls}">${esc(h2hStatusText(s))}</span>`)}
+  ${card(playKindBar(st),"play-kind-card")}
+  ${card(`<div class="play-toolbar">
+      <button class="btn btn-primary" onclick="h2hNewGame()">New game</button>
+      <button class="btn" onclick="h2hUndo()" ${!s.moves.length?"disabled":""}>Undo</button>
+      <button class="btn" onclick="h2hResign()" ${s.status!=="playing"?"disabled":""}>Resign (${h2hColorName(turn)})</button>
+      <button class="btn btn-ghost" onclick="h2hFlip()">${icon("flip")} Flip</button>
+      <button class="btn btn-ghost" onclick="h2hExportPgn()" ${!s.moves.length?"disabled":""}>PGN</button>
+      <button class="btn btn-ghost" onclick="h2hCopyFen()">FEN</button>
+      <span class="play-toolbar-sp"></span>
+      <label class="ctl-check" title="Flip the board automatically for the side to move"><input type="checkbox" ${s.autoFlip?"checked":""} onchange="h2hSetAutoFlip(this.checked)" /><span>Auto-flip</span></label>
+      <label class="ctl-check" title="Run Stockfish after every move"><input type="checkbox" ${s.analysisOn?"checked":""} onchange="h2hSetAnalysis(this.checked)" /><span>Live analysis</span></label>
+      <label class="small muted play-depth">Depth <select class="ctl ctl-sm" onchange="h2hSetDepth(this.value)">${depthOpts}</select></label>
+    </div>`,"play-toolbar-card")}
+  <div class="h2h-layout mt16">
+    <div class="card h2h-board-card">
+      ${players}
+      ${s.status!=="playing"?`<div class="h2h-result"><b>${esc(h2hStatusText(s))}</b>${s.endReason?` · ${esc(s.endReason)}`:""}<span class="h2h-result-sp"></span><button class="btn btn-primary btn-sm" onclick="h2hNewGame()">Play again</button></div>`:""}
+      <div class="h2h-board-row">${h2hEvalBarHtml(s,viewPly)}<div class="h2h-board-col">${boardHtml}</div></div>
+      <div class="viewer-controls h2h-review-ctrl">
+        <button class="btn btn-icon btn-ghost" onclick="h2hReview(0)" title="Starting position">⏮</button>
+        <button class="btn btn-icon" onclick="h2hReview(${Math.max(0,viewPly-1)})" title="Previous position">◀</button>
+        <button class="btn btn-icon" onclick="h2hReview(${Math.min(s.moves.length,viewPly+1)})" title="Next position">▶</button>
+        <button class="btn btn-sm ${live?"btn-ghost":"btn-primary"}" onclick="h2hReview(${s.moves.length})" title="Return to the live position">${live?"Live position":"Return to live"}</button>
+        <button class="btn btn-sm ${s.showBest?"btn-soft":"btn-ghost"}" onclick="h2hSetShowBest(${!s.showBest})" title="Toggle engine best-move arrow">Best arrow</button>
+        <span class="mono muted small">${viewPly} / ${s.moves.length}</span>
+      </div>
+      ${!live?`<div class="callout callout-info mt8 h2h-review-note">${viewPly>0?`Reviewing the position after move ${viewPly}.`:"Viewing the starting position."} <button class="link-btn" onclick="h2hReview(${s.moves.length})">Return to live</button> to keep playing.</div>`:""}
+      <div class="h2h-evalgraph">
+        <div class="chart-title" style="font-size:12px;margin-bottom:4px">White win probability <span class="muted" style="font-weight:500;font-size:10.5px">live · click to review any position</span></div>
+        ${h2hEvalGraphSvg(s,viewPly)}
+      </div>
+      <div class="move-list h2h-movelist" id="h2hMoveList">${h2hMoveListHtml(s,viewPly)}</div>
+    </div>
+    <div class="h2h-side">
+      <div class="card live-panel"><div class="card-title">Live analysis <span class="sub">${s.analysisOn?"Stockfish after every move":"paused for new moves"}</span></div>${h2hVerdictHtml(s,viewPly,live)}</div>
+      <div class="card"><div class="card-title">Live accuracy <span class="sub">both players</span></div>${h2hSummaryHtml(s)}</div>
+      <div class="card live-tips"><div class="small muted"><b>How to play:</b> drag a piece to a highlighted square, or click the piece then its destination. Press <kbd>F</kbd> to flip, <kbd>←</kbd>/<kbd>→</kbd> to review, <kbd>Esc</kbd> to return live.</div></div>
+    </div>
+  </div>`;
+}
+
+/* ---------- Behavioural clone ---------- */
 async function playLoadModel(){
   const st=ensurePlay();
   if(S.offline||S.demo){st.error="The clone needs the local server and real analyzed games.";renderView();return;}
@@ -2188,7 +2635,7 @@ async function playNewGame(){
   const st=ensurePlay();
   if(S.offline||S.demo){toast("Start the local server to play the clone","bad");return;}
   if(!st.opponent){toast("Pick a player first","bad");return;}
-  st.thinking=true;st.error=null;renderView();
+  st.thinking=true;st.error=null;S._playAnim=null;renderView();
   try{
     const r=await api("/api/play/new",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({username:st.opponent,human_color:st.humanColor,time_control:st.timeControl||undefined,
@@ -2199,9 +2646,9 @@ async function playNewGame(){
 }
 function playSetOpponent(v){const st=ensurePlay();st.opponent=v;st.session=null;playLoadModel();}
 function playSetMode(v){ensurePlay().mode=v;renderView();}
-function playSetColor(v){const st=ensurePlay();st.humanColor=v;st.session=null;renderView();}
-function playSetControl(v){ensurePlay().timeControl=v;renderView();}
-function playFlipView(){const st=ensurePlay();st.humanColor=st.humanColor==="w"?"b":"w";st.session=null;renderView();}
+function playSetColor(v){const st=ensurePlay();st.humanColor=v;st.session=null;S._playAnim=null;renderView();}
+function playSetControl(v){const st=ensurePlay();st.timeControl=v;renderView();}
+function playFlipView(){const st=ensurePlay();st.session=null;S._playAnim=null;renderView();}
 async function playResign(){
   const st=ensurePlay();if(!st.session)return;
   try{const r=await api("/api/play/resign",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -2217,6 +2664,27 @@ async function playCalibrate(){
   }catch(e){toast(e.message||"Calibration failed","bad");}
   st.thinking=false;renderView();
 }
+function playDragProvider(){const st=ensurePlay();return st.kind==="h2h"?h2hDragSpec():cloneDragSpec();}
+function cloneDragSpec(){
+  const st=ensurePlay(),s=st.session;
+  if(!s||s.status!=="playing"||st.thinking||st.pending)return {enabled:false};
+  const state=parseFen(s.fen);if(state.turn!==st.humanColor)return {enabled:false};
+  return {enabled:true,
+    canDrag(sq){const p=state.b[sqIdx(sq)];return !!(p&&p.c===st.humanColor);},
+    targets(sq){return legalMoves(state,sqIdx(sq)).map(m=>idxSq(m.to));},
+    onDrop(from,to){playDrop(from,to);}
+  };
+}
+function playDrop(from,to){
+  const st=ensurePlay(),s=st.session;
+  if(!s||s.status!=="playing"||st.thinking||st.pending)return;
+  const state=parseFen(s.fen);if(state.turn!==st.humanColor)return;
+  const p=state.b[sqIdx(from)];if(!p||p.c!==st.humanColor)return;
+  const all=legalMoves(state,sqIdx(from)),cands=all.filter(m=>m.to===sqIdx(to));
+  if(!cands.length)return;
+  if(cands.some(m=>m.promo)){st.selected=from;st.legal=all.map(m=>m.to);st.pending={from,to};renderView();return;}
+  playSubmit(from,to,null);
+}
 function playBoardClick(ev){
   const st=ensurePlay(),s=st.session;
   if(!s||s.status!=="playing"||st.thinking||st.pending)return;
@@ -2231,19 +2699,26 @@ function playBoardClick(ev){
   }
   if(st.selected===sq){st.selected=null;st.legal=[];renderView();return;}
   const from=sqIdx(st.selected),cands=legalMoves(state,from).filter(m=>m.to===i);
-  if(!cands.length){st.selected=null;st.legal=[];renderView();return;}
-  if(cands.some(m=>m.promo)){st.pending={from:st.selected,to:sq};renderView();return;}
-  playSubmit(st.selected,sq,null);
+  if(!cands.length){
+    const p=state.b[i];
+    if(p&&p.c===st.humanColor){st.selected=sq;st.legal=legalMoves(state,i).map(m=>m.to);}
+    else{st.selected=null;st.legal=[];}
+    renderView();return;
+  }
+  playDrop(st.selected,sq);
 }
 function playPickPromo(t){const st=S.play;if(!st.pending)return;const{from,to}=st.pending;st.pending=null;playSubmit(from,to,t);}
 async function playSubmit(from,to,promo){
   const st=ensurePlay(),s=st.session;if(!s)return;
-  const uci=from+to+(promo||"");
-  st.thinking=true;st.selected=null;st.legal=[];renderView();
+  const uci=from+to+(promo||""),oldFen=s.fen,oldCount=s.san_moves.length;
+  st.thinking=true;st.selected=null;st.legal=[];st.pending=null;renderView();
   try{
     const r=await api("/api/play/move",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({session_id:s.id,uci})});
     st.session=r.session;
+    const nm=(r.session.moves||[]).slice(oldCount);let curFen=oldFen,lastStep=null;
+    for(const m of nm){const nf=fenAfterUci(curFen,m.uci);if(!nf)break;lastStep={fenBefore:curFen,fenAfter:nf,uci:m.uci};curFen=nf;}
+    if(lastStep)S._playAnim={steps:[lastStep],orientation:st.humanColor==="b"?"black":"white",duration:190};
   }catch(e){st.error=e.message||"Move rejected";}
   st.thinking=false;renderView();
 }
@@ -2255,7 +2730,7 @@ function playExportPgn(){
   const st=ensurePlay(),s=st.session;if(!s||!s.san_moves.length){toast("No moves yet","bad");return;}
   const white=st.humanColor==="w"?"You":st.opponent,black=st.humanColor==="b"?"You":st.opponent;
   const res=s.status==="checkmate"||s.status==="timeout"||s.status==="resigned"?(s.winner==="w"?"1-0":"0-1"):s.status==="playing"?"*":"1/2-1/2";
-  let mv="";s.san_moves.forEach((san,i)=>{if(i%2===0)mv+=(i/2+1)+". ";mv+=san+" ";});
+  let mv="";s.san_moves.forEach((san,i)=>{if(i%2===0)mv+=(i/2+1)+". ";mv+=san+" "});
   const pgn=[`[Event "ChessScope clone match"]`,`[White "${white}"]`,`[Black "${black}"]`,
     `[TimeControl "${s.time_control}"]`,`[Result "${res}"]`,`[Annotator "clone ${st.mode} seed ${s.seed}"]`].join("\n")+"\n\n"+mv+res+"\n";
   triggerDownload(new Blob([pgn],{type:"application/x-chess-pgn"}),`clone_${st.opponent}_${s.id}.pgn`);
@@ -2273,7 +2748,7 @@ function playStatusText(s,st){
 function playClockHtml(s,st){
   if(!s)return "";
   const fmt=v=>{v=Math.max(0,v||0);const m=Math.floor(v/60),sec=Math.floor(v%60);return m+":"+String(sec).padStart(2,"0");};
-  const cc=s.clone_color; // NOTE: session_view returns clone_color
+  const cc=s.clone_color;
   return `<div class="clock-row">
     <div class="clock-box ${s.turn===st.humanColor?"active":""}"><span class="ck">You</span><span class="cv mono">${fmt(s.clocks[st.humanColor])}</span></div>
     <div class="clock-box ${s.turn===cc?"active":""}"><span class="ck">${esc(st.opponent)} clone</span><span class="cv mono">${fmt(s.clocks[cc])}</span></div>
@@ -2287,7 +2762,7 @@ function playRateTable(rows,unitFmt){
     <td class="num ${r.ok===false?"bad":r.ok===true?"good":"muted"}">${r.delta==null?"—":fmtSigned(r.delta,1)}</td></tr>`).join("")
   }</tbody></table></div>`;
 }
-VIEWS.play=function(p){
+function playCloneView(p){
   const st=ensurePlay();
   if(!st.model&&!st.error&&!st.loadingModel&&!S.offline&&!S.demo&&st.opponent){setTimeout(playLoadModel,0);}
   const s=st.session,m=st.model;
@@ -2300,7 +2775,7 @@ VIEWS.play=function(p){
   const canMove=s&&s.status==="playing"&&!st.thinking&&state.turn===st.humanColor;
   const boardHtml=renderBoard(boardFen,{orientation:st.humanColor==="b"?"black":"white",highlights:hl,
     dots:st.selected?st.legal:[],lastMove:last?[last.slice(0,2),last.slice(2,4)]:[],check:true,
-    clickHandler:canMove?"playBoardClick":null,coords:true})+(st.pending?playPromoHtml():"");
+    clickHandler:canMove?"playBoardClick":null,drag:canMove?"play":null,boardId:"play",coords:true})+(st.pending?playPromoHtml():"");
   const fid=s&&s.fidelity;
   const why=(s?s.moves:[]).filter(x=>x.actor==="clone").slice(-6).reverse();
   const mvPairs=[];if(s){for(let i=0;i<s.san_moves.length;i+=2)mvPairs.push([Math.floor(i/2)+1,s.san_moves[i],s.san_moves[i+1]]);}
@@ -2324,7 +2799,8 @@ VIEWS.play=function(p){
       d.clock_rows.map(r=>`<tr><td>${esc(r.bucket)}</td><td class="num">${fmtNum(r.accuracy,1)}%</td><td class="num muted">${r.moves}</td></tr>`).join("")}</tbody></table></div>
     <div class="small muted mt12">${d.notes.map(x=>esc(x)).join(" ")} Reference estimate ${m.elo_reference??"—"} is shown for context only — it never sets engine strength. Model confidence ${fmtPct(m.confidence*100,0)}.</div>`;
   return `
-  ${sec("Play the clone","A behavioral replica built from every measured rate in the profile: repertoire, per-phase and per-state error distributions, motifs, punish/convert gates, style mix and clock habits.")}
+  ${sec("Play chess","Local pass-and-play with live Stockfish review after every move — or test your game against a behavioural clone.",s?`<span class="pill ${s.status==="playing"?"pill-green":"pill-amber"}">${esc(playStatusText(s,st))}</span>`:"")}
+  ${card(playKindBar(st),"play-kind-card")}
   <div class="card" style="padding:12px 14px">
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
       <label class="small muted">Player</label>
@@ -2366,7 +2842,8 @@ VIEWS.play=function(p){
       <span class="muted small">${x.phase?esc(x.phase):""}${x.state?" · "+esc(x.state):""}${x.drop!=null?" · −"+fmtNum(x.drop,1)+" win%":""}${x.spent!=null?" · "+fmtNum(x.spent,1)+"s":""}${x.book?" · book: "+esc(x.book):""}</span></div>
       <ul>${(x.why||[]).map(w=>`<li>${esc(w)}</li>`).join("")}</ul></div>`).join("")}</div>`):""}
   ${st.calib?sec("Calibration report",`${st.calib.samples} held-out positions from their own games · ${st.calib.passed}/${st.calib.total} checks inside tolerance`)+card(playRateTable(st.calib.rows)+`<div class="callout ${st.calib.pass?"callout-good":"callout-bad"} mt12">${st.calib.pass?"The clone reproduces this player's measured error distribution within tolerance.":"Outside tolerance — re-run analysis on more games, or raise the sample count."} Repertoire hit rate ${fmtNum(st.calib.book_hit_pct,0)}%.</div>`):""}`;
-};
+}
+VIEWS.play=function(p){return ensurePlay().kind==="h2h"?playH2HView(p):playCloneView(p);};
 
 VIEWS.report=function(p){
   return `
@@ -2465,6 +2942,20 @@ function onGlobalKey(e){
   }
   if(e.key==="Escape"){if($("#analysisModal")||$("#customModal"))closeModal();if(S.userMenuOpen)closeUserMenu();return;}
   if(typing)return;
+  if(S.profile&&S.tab==="play"&&S.play&&S.play.kind==="h2h"&&S.play.h2h){
+    const s=S.play.h2h,n=s.moves.length,vp=h2hViewPly(s);
+    if(e.key==="f"||e.key==="F"){h2hFlip();return;}
+    if(e.key==="ArrowLeft"){e.preventDefault();h2hReview(vp-1);return;}
+    if(e.key==="ArrowRight"){e.preventDefault();h2hReview(vp+1);return;}
+    if(e.key==="Home"){e.preventDefault();h2hReview(0);return;}
+    if(e.key==="End"){e.preventDefault();h2hReview(n);return;}
+    if(e.key==="Escape"){
+      if(s.pending){s.pending=null;renderViewQuiet();return;}
+      if(vp!==n){h2hReview(n);return;}
+    }
+    if((e.key==="u"||e.key==="U")&&!e.ctrlKey&&!e.metaKey){h2hUndo();return;}
+    return;
+  }
   if(S.profile&&S.tab==="puzzles"){
     if(e.key==="n"||e.key==="N")puzzleLoad(S.pz.index+1);
     else if(e.key==="p"||e.key==="P")puzzleLoad(S.pz.index-1);
@@ -2606,7 +3097,7 @@ function buildDemo(){
       w_err_user:+((labels.inaccuracy+2*labels.mistake+3*labels.miss+3.5*labels.blunder)/mine.length*100).toFixed(2),
       opening_acc:+(mine.filter(p=>p.phase==="opening").reduce((x,p)=>x+p.acc,0)/Math.max(1,mine.filter(p=>p.phase==="opening").length)).toFixed(2),
       phase_accuracy_user:demoPhaseAcc(mine),phase_accuracy_opp:demoPhaseAcc(a._opp),
-      est_rating_user:estElo(a._acc,mine.reduce((x,p)=>x+p.cp_loss,0)/mine.length),est_rating_opp:estElo(avg(a._opp.map(p=>p.acc)),avg(a._opp.map(p=>p.cp_loss))),
+      est_rating_user:estElo(a._acc,mine.reduce((x,p)=>x+p.cp_loss,0)/mine.length),est_rating_opp:estElo(a._opp.length?a._opp.reduce((x,p)=>x+p.acc,0)/a._opp.length:null,a._opp.length?a._opp.reduce((x,p)=>x+p.cp_loss,0)/a._opp.length:null),
       endgame_acc:null,max_wp:+Math.max(...wps).toFixed(1),min_wp:+Math.min(...wps).toFixed(1),
       blown_win:Math.max(...wps)>=80&&g.user_result!=="win",comeback:Math.min(...wps)<=20&&g.user_result!=="loss",
       first_user_moves:[g.user_color==="white"?a.plies[0].san:a.plies[1].san],user_moves:mine.length,opening_user_moves:mine.filter(p=>p.phase==="opening").length};

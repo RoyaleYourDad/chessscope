@@ -7,7 +7,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -31,44 +31,48 @@ ENGINE_UA = "ChessScope/1.0 (local chess analysis; python-chess)"
 # re-analyses suspicious / decisive positions at critical_depth with more lines.
 PRESETS: dict[str, dict] = {
     "quick": {
-        "label": "Quick",
+        "label": "Fast",
         "base_depth": 8,
-        "critical_depth": 12,
+        "critical_depth": 8,
         "base_multipv": 2,
-        "critical_multipv": 3,
+        "critical_multipv": 2,
         "crit_threshold": 4.0,
         "hash_mb": 32,
-        "desc": "Fast pass (~2-3x faster). Good for a first look or very large histories.",
+        "single_pass": True,
+        "desc": "Chess.com-style single pass, depth 8. Fastest first look.",
     },
     "standard": {
-        "label": "Standard",
-        "base_depth": 10,
-        "critical_depth": 14,
+        "label": "Review (default)",
+        "base_depth": 12,
+        "critical_depth": 12,
         "base_multipv": 2,
-        "critical_multipv": 3,
+        "critical_multipv": 2,
         "crit_threshold": 3.5,
         "hash_mb": 64,
-        "desc": "Balanced accuracy and speed. Re-checks every critical position deeper.",
+        "single_pass": True,
+        "desc": "Chess.com-style Game Review: ONE Stockfish pass per position, cached forever.",
     },
     "deep": {
         "label": "Deep",
-        "base_depth": 12,
+        "base_depth": 16,
         "critical_depth": 16,
         "base_multipv": 2,
-        "critical_multipv": 3,
+        "critical_multipv": 2,
         "crit_threshold": 3.0,
         "hash_mb": 96,
-        "desc": "Deep two-pass analysis. Recommended for serious profiling (all games can take a while).",
+        "single_pass": True,
+        "desc": "Single pass at depth 16. Stronger, still no second re-check pass.",
     },
     "extreme": {
-        "label": "Extreme",
-        "base_depth": 14,
-        "critical_depth": 19,
-        "base_multipv": 3,
-        "critical_multipv": 3,
+        "label": "Maximum",
+        "base_depth": 20,
+        "critical_depth": 20,
+        "base_multipv": 2,
+        "critical_multipv": 2,
         "crit_threshold": 2.5,
         "hash_mb": 128,
-        "desc": "Maximum verification depth. Very slow - best used on selected periods or small histories.",
+        "single_pass": True,
+        "desc": "Single pass at depth 20. Slow; for small selections only.",
     },
 }
 

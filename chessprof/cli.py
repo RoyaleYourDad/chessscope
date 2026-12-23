@@ -242,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("analyze", help="Fetch the games in scope from Chess.com (lazily), run deep Stockfish analysis, build profile & report")
     p.add_argument("user")
-    p.add_argument("--preset", choices=list(config.PRESETS.keys()), default="deep")
+    p.add_argument("--preset", choices=list(config.PRESETS.keys()), default="standard")
     p.add_argument("--workers", type=int, default=None)
     p.add_argument("--refresh", action="store_true", help="Re-analyze games even if cached")
     _add_selection_args(p)

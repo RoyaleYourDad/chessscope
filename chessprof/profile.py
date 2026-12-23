@@ -102,7 +102,7 @@ def _werr_counts(labels: dict) -> float:
 def _count_labels(items: list[dict]) -> dict:
     c = Counter(it["label"] for it in items)
     return {
-        "brilliant": c.get("brilliant", 0), "great": c.get("great", 0), "best": c.get("best", 0),
+        "brilliant": c.get("brilliant", 0), "great": c.get("great", 0), "tricky": c.get("tricky", 0), "best": c.get("best", 0),
         "excellent": c.get("excellent", 0), "good": c.get("good", 0), "inaccuracy": c.get("inaccuracy", 0),
         "mistake": c.get("mistake", 0), "miss": c.get("miss", 0), "blunder": c.get("blunder", 0),
     }
@@ -110,7 +110,7 @@ def _count_labels(items: list[dict]) -> dict:
 
 def _rates(labels: dict, n: int) -> dict:
     if not n:
-        return {k: 0.0 for k in ("inaccuracy", "mistake", "miss", "blunder", "major", "weighted", "brilliant", "great", "best")}
+        return {k: 0.0 for k in ("inaccuracy", "mistake", "miss", "blunder", "major", "weighted", "brilliant", "great", "tricky", "best")}
     return {
         "inaccuracy": round(100.0 * labels.get("inaccuracy", 0) / n, 2),
         "mistake": round(100.0 * labels.get("mistake", 0) / n, 2),
@@ -120,6 +120,7 @@ def _rates(labels: dict, n: int) -> dict:
         "weighted": round(100.0 * _werr_counts(labels) / n, 2),
         "brilliant": round(100.0 * labels.get("brilliant", 0) / n, 3),
         "great": round(100.0 * labels.get("great", 0) / n, 3),
+        "tricky": round(100.0 * labels.get("tricky", 0) / n, 3),
         "best": round(100.0 * labels.get("best", 0) / n, 2),
     }
 
@@ -181,7 +182,7 @@ def _build_rows(selected_games: list[dict], analyses: dict[str, dict]) -> list[d
             # user-perspective win probability series across all positions
             wps = []
             for pos in positions:
-                wp_white = metrics.winprob_white(pos)
+                wp_white = metrics.winprob_white(pos, rating=g.get("user_rating"))
                 wps.append(wp_white if uc == "white" else 100.0 - wp_white)
             max_wp = max(wps) if wps else 50.0
             min_wp = min(wps) if wps else 50.0
@@ -287,7 +288,7 @@ def _build_ups(rows: list[dict], analyses: dict[str, dict]) -> list[dict]:
                 "best_san": pl.get("best_san"), "best_uci": pl.get("best_uci"),
                 "played_is_best": bool(pl.get("played_is_best")),
                 "refute_san": pl.get("refute_san"), "refute_tags": pl.get("refute_tags") or [],
-                "brilliant": bool(pl.get("brilliant")), "great": bool(pl.get("great")),
+                "brilliant": bool(pl.get("brilliant")), "great": bool(pl.get("great")), "tricky": bool(pl.get("tricky")),
                 "sacrifice": bool(pl.get("sacrifice")), "only_move": bool(pl.get("only_move")),
                 "f": f, "color": uc, "url": row["url"], "date": row["date"], "end_time": row["end_time"],
                 "opp_username": row["opp_username"], "opp_rating": row["opp_rating"],
@@ -362,7 +363,7 @@ def _aggregate_quality(ups: list[dict], rows: list[dict], analyses: dict[str, di
             opp_acc_w += r["opp_moves"]
         if r.get("acpl_opp") is not None and r.get("opp_moves"):
             opp_cpl.append(r["acpl_opp"])
-    opp_labels_d = {k: opp_labels.get(k, 0) for k in ("brilliant", "great", "best", "excellent", "good", "inaccuracy", "mistake", "miss", "blunder")}
+    opp_labels_d = {k: opp_labels.get(k, 0) for k in ("brilliant", "great", "tricky", "best", "excellent", "good", "inaccuracy", "mistake", "miss", "blunder")}
     by_phase = {}
     for ph in ("opening", "middlegame", "endgame"):
         items = [u for u in ups if u["phase"] == ph]
@@ -613,7 +614,7 @@ def _aggregate_tactics(ups: list[dict], rows: list[dict], analyses: dict[str, di
         "blunder_gallery": blunder_gallery,
         "practice": practice,
         "great_moves": great_moves[:24],
-        "brilliant_count": quality["labels"]["brilliant"], "great_count": quality["labels"]["great"],
+        "brilliant_count": quality["labels"]["brilliant"], "great_count": quality["labels"]["great"], "tricky_count": quality["labels"].get("tricky", 0),
         "missed_wins_count": len(missed_wins), "missed_mates_count": len(missed_mates),
         "missed_win_examples": [_err_example(u) for u in sorted(missed_wins + missed_mates, key=lambda x: -x["delta_win"])[:8]],
         "opp_errors_faced": faced, "opp_errors_exploited": exploited,

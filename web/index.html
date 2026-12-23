@@ -7,6 +7,7 @@
 <title>ChessScope · Deep Chess.com Analysis</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml" />
 <link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="boardfx.css" />
 </head>
 <body>
 <div class="app" id="app">
@@ -40,7 +41,7 @@
       <div class="nav-group">Library</div>
       <button class="nav-item" data-tab="games"><span class="nav-ico" data-ico="games"></span><span>Games</span></button>
       <button class="nav-item" data-tab="puzzles"><span class="nav-ico" data-ico="puzzles"></span><span>Puzzles</span><span class="nav-count" id="puzzleCount"></span></button>
-      <button class="nav-item" data-tab="play"><span class="nav-ico" data-ico="play"></span><span>Play the clone</span></button>
+      <button class="nav-item" data-tab="play"><span class="nav-ico" data-ico="play"></span><span>Play</span></button>
       <button class="nav-item" data-tab="report"><span class="nav-ico" data-ico="report"></span><span>Full report</span></button>
     </nav>
 
@@ -92,6 +93,7 @@
 <div id="modalRoot"></div>
 <div id="toastRoot" class="toast-root" aria-live="polite"></div>
 <noscript><div style="padding:40px">ChessScope needs JavaScript enabled.</div></noscript>
+<script src="boardfx.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

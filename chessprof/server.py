@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import config, custom, fetch, filters, profile as profile_mod, report as report_mod, clone
+from . import config, custom, fetch, filters, profile as profile_mod, report as report_mod, clone, live
 from .analysis import AnalysisCancelled, analysis_dir, analyze_game, load_all_analyses, load_analysis, run_analysis
 
 import chess
@@ -447,7 +447,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 return self._serve_static("index.html")
-            if path in ("/styles.css", "/app.js", "/favicon.svg", "/logo.svg") or (path.startswith("/pieces/") and path.endswith(".svg") and ".." not in path):
+            if path in ("/styles.css", "/app.js", "/boardfx.css", "/boardfx.js", "/favicon.svg", "/logo.svg") or (path.startswith("/pieces/") and path.endswith(".svg") and ".." not in path):
                 return self._serve_static(path.lstrip("/"))
             if path == "/api/health":
                 exe = config.find_engine()
@@ -814,6 +814,28 @@ class Handler(BaseHTTPRequestHandler):
                 sess["winner"] = "b" if sess["human_color"] == "w" else "w"
                 clone._save(sess)
                 return self._json({"session": clone.session_view(sess)})
+            if path == "/api/live/analyze":
+                fen = body.get("fen")
+                uci = body.get("uci")
+                depth = body.get("depth", live.DEFAULT_DEPTH)
+                prev_error = _bool_param(body.get("prev_error"))
+                try:
+                    result = live.analyze_move(
+                        fen, uci,  # type: ignore[arg-type]
+                        depth=depth if depth is not None else live.DEFAULT_DEPTH,
+                        prev_error=prev_error,
+                    )
+                except ValueError as e:
+                    return self._err(400, str(e))
+                except (RuntimeError, FileNotFoundError) as e:
+                    msg = str(e)
+                    if not msg.startswith("Stockfish is not available"):
+                        msg = f"Stockfish is not available: {msg}"
+                    return self._err(503, msg)
+                except Exception as e:
+                    traceback.print_exc()
+                    return self._err(500, f"Live analysis failed: {e}")
+                return self._json(result)
             return self._err(404, "Not found")
         except Exception as e:
             traceback.print_exc()

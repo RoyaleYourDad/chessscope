@@ -251,7 +251,7 @@ def generate_report(profile: dict) -> str:
     A(_tbl(["Label", "Your moves", "% of your moves", "Opponent moves", "% of opponent moves"],
            [[k.title(), q["labels"].get(k, 0), _pct(100 * q["labels"].get(k, 0) / max(1, q["moves"]), 2),
              q["opp_labels"].get(k, 0), _pct(100 * q["opp_labels"].get(k, 0) / max(1, q["opp_moves"]), 2)]
-            for k in ("brilliant", "great", "best", "excellent", "good", "inaccuracy", "mistake", "miss", "blunder")]))
+            for k in ("brilliant", "great", "best", "excellent", "good", "tricky", "inaccuracy", "mistake", "miss", "blunder")]))
     A("")
     A("### Accuracy & errors by phase")
     A("")
@@ -483,8 +483,8 @@ def generate_report(profile: dict) -> str:
     A("")
     A(f"- **Data:** {_history_sentence(m)} Non-standard variants (Chess960, etc.) are excluded.")
     A(f"- **Engine:** {m['engine']} runs locally (no games leave the machine). Every position is evaluated in pass 1 (MultiPV 2). Pass 2 automatically re-evaluates suspicious, decisive, sharp or material-conceding positions at a higher depth with 3 lines ({m['deep_positions']} of {m['total_positions']} positions were deep-checked in this sample).")
-    A("- **Accuracy:** each move's accuracy is derived from the drop in Stockfish win probability (Lichess-style formula: `103.1668 * exp(-0.04354 * drop) - 3.1669`), with mate scores treated as 100%/0%. ACPL is the average capped centipawn loss.")
-    A("- **Labels:** Best/Excellent/Good/Inaccuracy/Mistake/Blunder come from win-probability-drop thresholds (0.8 / 3 / 6 / 12 / 20 points) with Best when the engine's top move was played. Brilliant = sound sacrifice (verified with static exchange evaluation and the engine's principal variation) that is the best move and keeps at least equal chances. Great = unique best move with a large gap to the second-best line in a non-trivial position. Miss = failure to convert a forced mate or a winning position (>=75% to <55% win probability).")
+    A("- **Accuracy:** each move's accuracy is derived from the drop in rating-aware expected points (winning chances) (Lichess-style formula: `103.1668 * exp(-0.04354 * drop) - 3.1669`), with mate scores treated as 100%/0%. ACPL is the average capped centipawn loss.")
+    A("- **Labels:** Best/Excellent/Good/Inaccuracy/Mistake/Blunder come from expected-points-loss thresholds (0 / 2 / 5 / 10 / 20 EP points, Chess.com-style rating-aware model) with Best when the engine's top move was played. Brilliant = a good piece sacrifice that is the best or nearly-best move, played from a non-winning position and leaving a playable position (more generous for lower-rated players). Great = a move critical to the outcome: the only good move, with a large expected-points gap to the second-best line. Tricky = a Good/Inaccuracy move creating a sacrifice or tactical threat the best move does not create (no retreats or simple recaptures). Miss = failing to capitalize on the opponent's mistake or missing a forced mate.")
     A("- **Themes:** tactical motifs (fork, pin, skewer, discovered attack, double check, back-rank/smothered mate, hanging/loose piece, removing the defender, promotion, sacrifice) are detected on the board for your move, the engine's best alternative and the opponent's refutation.")
     A("- **Skill scores** are a transparent rubric mapped from measured error rates, accuracy in specific game states, conversion rates, opening/endgame/time statistics and consistency metrics. They are **not** an official rating and they are only as reliable as the sample size behind them; the confidence column tells you how much evidence backs each score.")
     A("- **Clock data:** taken from PGN clock annotations. Bullet clocks have 0.1s resolution and increments can make very short think times noisy. Times of day are UTC.")
